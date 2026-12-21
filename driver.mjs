@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const [op, id, sockets, settings, data, harness, mode, expiry] =
   process.argv.slice(2);
@@ -15,7 +15,9 @@ async function rpc(operation, params = {}, target = id) {
   const socket = connect(
     `/run/user/${process.getuid()}/ap-exedev/provider.sock`,
   );
-  socket.setTimeout(13500, () => socket.destroy(Error("Provider timeout")));
+  socket.setTimeout((params.workload ? params.timeout_ms : 0) + 13500, () =>
+    socket.destroy(Error("Provider timeout")),
+  );
   try {
     socket.write(
       JSON.stringify({
@@ -36,22 +38,46 @@ async function rpc(operation, params = {}, target = id) {
     socket.destroy();
   }
 }
-async function exec(command, check = true) {
+async function exec(command, workload) {
+  // Signed scripts can be 64 KiB before JSON and base64 expansion. Keep
+  // the privileged argv fixed and pass just the final script as data.
+  if (
+    workload &&
+    workload !== "tool" &&
+    Buffer.byteLength(JSON.stringify(command)) > 36000
+  ) {
+    const path = `script-${randomUUID()}`;
+    await upload(path, command.at(-1));
+    command = [
+      "python3",
+      "-I",
+      "-c",
+      "import os,sys;s=open(sys.argv[1],'rb').read();os.unlink(sys.argv[1]);os.execvp(sys.argv[2],sys.argv[2:]+[s])",
+      path,
+      ...command.slice(0, -1),
+    ];
+  }
   const { exit_code, stdout, stderr, truncated, timed_out } = await rpc(
     "exec_bounded",
     {
       command,
       runtime_control: true,
-      timeout_ms: 8000,
-      max_output_bytes: 65536,
+      workload,
+      timeout_ms: workload === "tool" ? 600000 : workload ? 3600000 : 8000,
+      // One extra code point lets the runtime mark each truncated stream.
+      max_output_bytes: workload ? 256 * 1024 + 4 : 65536,
     },
   );
-  if (check && (exit_code !== 0 || truncated || timed_out))
+  if (
+    workload !== "run" &&
+    workload !== "tool" &&
+    (exit_code !== 0 || (!workload && truncated) || timed_out)
+  )
     throw Error(`Guest operation failed (${exit_code})`);
   return {
     exit_code: exit_code ?? 124,
     stdout,
-    stderr: stderr + (truncated ? "\n[truncated]" : ""),
+    stderr,
   };
 }
 async function upload(path, bytes) {
@@ -123,8 +149,11 @@ async function sandbox(p) {
         if (!/^[a-f0-9]{32}$/.test(p.snapshot_id))
           throw Error("Invalid snapshot reference");
         const source = `jobs/${p.snapshot_id}/snapshot-project`;
-        if (existsSync(source) && readFileSync(source, "utf8") === project &&
-            (await rpc("state", {}, p.snapshot_id)).state === "stopped")
+        if (
+          existsSync(source) &&
+          readFileSync(source, "utf8") === project &&
+          (await rpc("state", {}, p.snapshot_id)).state === "stopped"
+        )
           snapshot_id = p.snapshot_id;
       }
       await rpc("create", {
@@ -178,46 +207,55 @@ async function sandbox(p) {
           "source.tgz",
           "/workspace/source.tgz",
         ]);
-        await exec([
-          ...isolated,
-          "tar",
-          "--no-same-owner",
-          "-xzf",
-          "/workspace/source.tgz",
-        ]);
+        await exec(
+          [
+            ...isolated,
+            "tar",
+            "--no-same-owner",
+            "-xzf",
+            "/workspace/source.tgz",
+          ],
+          "prepare",
+        );
       }
       if (p.git) {
-        await exec([...isolated, "git", "init", "-q"]);
-        await exec([
-          ...isolated,
-          "sh",
-          "-ec",
-          p.git_bootstrap,
-          "sh",
-          "--global",
-          "/workspace/hooks",
-          ...["author", "committer", "co_author"].flatMap((k) => [
-            p.git[k]?.name ?? "",
-            p.git[k]?.email ?? "",
-          ]),
-        ]);
+        await exec([...isolated, "git", "init", "-q"], "prepare");
+        await exec(
+          [
+            ...isolated,
+            "sh",
+            "-ec",
+            p.git_bootstrap,
+            "sh",
+            "--global",
+            "/workspace/hooks",
+            ...["author", "committer", "co_author"].flatMap((k) => [
+              p.git[k]?.name ?? "",
+              p.git[k]?.email ?? "",
+            ]),
+          ],
+          "prepare",
+        );
       }
       for (const hook of p.build
         ? ["setup"]
         : p.skip_setup || snapshot_id
           ? ["resume"]
           : ["setup", "resume"])
-        await exec([
-          ...isolated,
-          "sh",
-          "-ec",
-          `if test -f .agents/${hook}; then .agents/${hook}; else ${p[hook] || ":"}\nfi`,
-        ]);
+        await exec(
+          [
+            ...isolated,
+            "sh",
+            "-ec",
+            `if test -f .agents/${hook}; then .agents/${hook}; else ${p[hook] || ":"}\nfi`,
+          ],
+          "prepare",
+        );
       return ok;
     }
     case "seal_snapshot": {
       const project = readFileSync(`jobs/${id}/snapshot-project`, "utf8");
-      await exec(["sync"]);
+      await exec(["sync"], "prepare");
       await rpc("snapshot", { project });
       // Publication, pinning and retirement belong to ap-runtime.
       return ok;
@@ -241,28 +279,54 @@ async function sandbox(p) {
         "sh",
         String(p.memory_mib),
       ]);
-      await exec([
-        ...isolated,
-        "sh",
-        "-ec",
-        `if test -f .agents/resume; then .agents/resume; else ${p.resume || ":"}\nfi`,
-      ]);
+      await exec(
+        [
+          ...isolated,
+          "sh",
+          "-ec",
+          `if test -f .agents/resume; then .agents/resume; else ${p.resume || ":"}\nfi`,
+        ],
+        "prepare",
+      );
       return ok;
     case "run":
-      return exec([...isolated, "sh", "-c", p.command], false);
-    case "tool":
+      return exec([...isolated, "sh", "-c", p.command], "run");
+    case "tool": {
+      const input = JSON.stringify(p.input);
+      if (Buffer.byteLength(JSON.stringify(input)) < 32000)
+        return exec(
+          [
+            ...isolated,
+            "python3",
+            "-I",
+            "-S",
+            "-c",
+            "import sys,io;sys.stdin=io.StringIO(sys.argv[1]);\n" + p.script,
+            input,
+          ],
+          "tool",
+        );
+      // Larger writes/edits exceed SSH and Linux argv limits. Open and
+      // unlink in the login user's private directory before dropping privilege.
+      const path = `tool-${randomUUID()}`;
+      await upload(path, input);
       return exec(
         [
+          "python3",
+          "-I",
+          "-c",
+          "import os,sys;f=open(sys.argv[1],'rb');os.unlink(sys.argv[1]);os.dup2(f.fileno(),0);os.execvp(sys.argv[2],sys.argv[2:])",
+          path,
           ...isolated,
           "python3",
           "-I",
           "-S",
           "-c",
-          "import sys,io;sys.stdin=io.StringIO(sys.argv[1]);\n" + p.script,
-          JSON.stringify(p.input),
+          p.script,
         ],
-        false,
+        "tool",
       );
+    }
     case "terminate":
       await rpc("terminate");
       return ok;
@@ -271,7 +335,7 @@ async function sandbox(p) {
   }
 }
 
-function relay(path, body) {
+function relay(path, body, signal) {
   const tool = path === "/v1/tools";
   if (!tool && !["/v1/chat/completions", "/v1/messages"].includes(path))
     throw Error("Invalid relay path");
@@ -286,6 +350,7 @@ function relay(path, body) {
         path,
         method: "POST",
         headers,
+        signal,
       },
       (res) => {
         let text = "";
@@ -293,7 +358,8 @@ function relay(path, body) {
         res.on("error", reject);
         res.on("data", (chunk) => {
           text += chunk;
-          if (text.length > 1024 * 1024) res.destroy(Error("Relay limit"));
+          if (text.length > (tool ? 3 * 1024 * 1024 + 4096 : 1024 * 1024))
+            res.destroy(Error("Relay limit"));
         });
         res.on("end", () =>
           resolve({
@@ -305,7 +371,9 @@ function relay(path, body) {
       },
     );
     req.on("error", reject);
-    req.setTimeout(130000, () => req.destroy(Error("Relay timeout")));
+    req.setTimeout(tool ? 630000 : 130000, () =>
+      req.destroy(Error("Relay timeout")),
+    );
     req.end(body);
   });
 }
@@ -326,7 +394,12 @@ async function hosted() {
   if (session.mcp_url) throw Error("MCP transport unavailable");
   const transcript = join(data, "pi.jsonl");
   const queue = [];
-  let stop = false;
+  const shutdown = new AbortController();
+  const stop = () => shutdown.abort();
+  const signal = AbortSignal.any([
+    shutdown.signal,
+    AbortSignal.timeout(Math.max(0, Number(expiry) * 1000 - Date.now())),
+  ]);
   const lines = createInterface({ input: process.stdin });
   lines.on("line", (s) => {
     try {
@@ -346,18 +419,10 @@ async function hosted() {
     } catch {}
   });
   const control = connect(join(sockets, "control"));
-  control.on("error", () => {
-    stop = true;
-  });
-  control.on("close", () => {
-    stop = true;
-  });
-  control.on("data", () => {
-    stop = true;
-  });
-  process.on("SIGTERM", () => {
-    stop = true;
-  });
+  control.on("error", stop);
+  control.on("close", stop);
+  control.on("data", stop);
+  process.on("SIGTERM", stop);
   try {
     await rpc("create", {
       identity: id,
@@ -380,7 +445,7 @@ async function hosted() {
       await upload("AGENTS.md", readFileSync(join(settings, "AGENTS.md")));
     await rpc("place_harness", { harness, interface: mode });
     let ready = false;
-    while (!stop && Date.now() < Number(expiry) * 1000) {
+    while (!signal.aborted && Date.now() < Number(expiry) * 1000) {
       const input = queue.shift() ?? "";
       if (input) await upload("input.tmp", input + "\n");
       const frame = JSON.parse(
@@ -400,13 +465,14 @@ async function hosted() {
       if (frame.out) process.stdout.write(Buffer.from(frame.out, "base64"));
       if (frame.request) {
         const req = JSON.parse(await download("request"));
-        const response = await relay(req.path, req.body);
+        const response = await relay(req.path, req.body, signal);
         await upload("answer.tmp", gzipSync(JSON.stringify(response)));
         await exec(["mv", "answer.tmp", "answer"]);
       }
       await delay(150);
     }
   } catch (e) {
+    if (signal.aborted && e.name === "AbortError") return;
     console.error(
       "Harness transport failure",
       e.stack?.match(/driver\.mjs:\d+/g),

@@ -17,6 +17,12 @@ const tag = "agent-plane-worker";
 const runtime = "exedev";
 const profile = { cpus: 1, memory_mib: 2048 };
 const leaseMs = 10 * 60_000;
+const streamLimit = 256 * 1024 + 4;
+export function workloadLimit(p) {
+  if (p?.operation !== "exec_bounded" || p.runtime_control !== true) return 0;
+  if (p.workload === "tool") return 600000;
+  return ["run", "prepare"].includes(p.workload) ? 3600000 : 0;
+}
 const id = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const actions = new Set([
   "create",
@@ -103,13 +109,14 @@ function guestArgs(p) {
     max_output_bytes = 32768,
   } = p;
   if (operation === "exec_bounded") {
+    const workload = workloadLimit(p);
     requireValid(
       Array.isArray(command) &&
         bounded(command.length, 256) &&
         command[0] &&
         command.every((s) => typeof s === "string" && !s.includes("\0")) &&
-        bounded(timeout_ms, 8000) &&
-        bounded(max_output_bytes, 65536),
+        bounded(timeout_ms, workload || 8000) &&
+        bounded(max_output_bytes, workload ? streamLimit : 65536),
     );
     return { operation, command, timeout_ms, max_output_bytes };
   }
@@ -128,7 +135,10 @@ async function remote(vm, args, signal) {
   const program = `import base64;exec(base64.b64decode("${guest}"))`;
   const command = `python3 -I -c ${quote(program)} ${data}`;
   requireValid(command.length < 64000);
-  const reply = await vm.ssh(command, { signal, maxOutputBytes: 450000 });
+  const reply = await vm.ssh(command, {
+    signal,
+    maxOutputBytes: args.deadline_ms ? 12 * streamLimit + 4096 : 450000,
+  });
   requireValid(reply.exitCode === 0);
   const r = JSON.parse(reply.stdout);
   if (args.operation === "exec_bounded") {
@@ -136,7 +146,11 @@ async function remote(vm, args, signal) {
     requireValid(
       typeof stdout === "string" &&
         typeof stderr === "string" &&
-        Buffer.byteLength(stdout + stderr) <= 3 * args.max_output_bytes &&
+        (args.deadline_ms
+          ? [stdout, stderr].every(
+              (s) => Buffer.byteLength(s) <= args.max_output_bytes,
+            )
+          : Buffer.byteLength(stdout + stderr) <= 3 * args.max_output_bytes) &&
         typeof timed_out === "boolean" &&
         typeof truncated === "boolean" &&
         (timed_out ? exit_code === null : Number.isInteger(exit_code)),
@@ -175,7 +189,7 @@ export function provider(api, dir, now = Date.now, capacity = 1) {
   }
   let admitting = false;
   return {
-    async request(p) {
+    async request(p, disconnected) {
       try {
         if (p?.operation === "prepare_image") {
           requireValid(
@@ -218,8 +232,10 @@ export function provider(api, dir, now = Date.now, capacity = 1) {
           }
         }
         if (p.operation === "create" && admitting) throw busy();
-        const reply = await w.request(p, (vm) =>
-          [...workers.values()].some((other) => other.owns(vm)),
+        const reply = await w.request(
+          p,
+          (vm) => [...workers.values()].some((other) => other.owns(vm)),
+          disconnected,
         );
         if (
           reply.result?.state === "missing" &&
@@ -248,6 +264,8 @@ export function provider(api, dir, now = Date.now, capacity = 1) {
 function worker(api, file, now, workers) {
   let slot = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
   let pending = 0;
+  let workloads = 0;
+  let cancel = new AbortController();
   let tail = Promise.resolve();
   function save(value) {
     if (value) {
@@ -259,8 +277,9 @@ function worker(api, file, now, workers) {
     } else unlinkSync(file);
     slot = value;
   }
-  async function inventory(signal) {
+  async function inventory(signal, expected = slot) {
     const vms = await api.ls(undefined, { signal });
+    if (slot !== expected) throw conflict();
     const vm = vms.find((v) => v.name === slot.name);
     if (!vm) {
       // An interrupted creation can complete after the client disconnects.
@@ -283,7 +302,7 @@ function worker(api, file, now, workers) {
     }
     save(null);
   }
-  async function operate(p, signal, known) {
+  async function operate(p, signal, known, workload) {
     const { sandbox_id: sandbox, operation, surface_id } = p;
     requireValid(
       surface_id === runtime &&
@@ -437,8 +456,12 @@ function worker(api, file, now, workers) {
       if (operation === "state") return missing;
       throw unavailable();
     }
-    const preserve = slot.role === "workspace" && operation === "suspend" && !slot.suspended;
-    if ((!preserve && now() >= slot.expires) || vm.info.egressPolicy !== "integrations")
+    const preserve =
+      slot.role === "workspace" && operation === "suspend" && !slot.suspended;
+    if (
+      (!preserve && now() >= slot.expires) ||
+      vm.info.egressPolicy !== "integrations"
+    )
       throw conflict();
     if (!slot.confirmed)
       save({ ...slot, confirmed: true, created: vm.info.createdAt });
@@ -655,6 +678,28 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
         vm_name: vm.name,
       };
     const args = guestArgs(p);
+    if (workload) {
+      requireValid(
+        slot.network === "none" &&
+          slot.role !== "harness" &&
+          (p.workload !== "tool" || slot.role === "workspace"),
+      );
+      signal.throwIfAborted();
+      const start = now();
+      const remaining = Math.min(
+        args.timeout_ms,
+        slot.expires - start,
+        workload.deadline - start,
+      );
+      if (remaining <= 0) throw conflict();
+      args.timeout_ms = remaining;
+      args.deadline_ms = start + remaining;
+      signal = AbortSignal.any([
+        workload.signal,
+        AbortSignal.timeout(remaining),
+      ]);
+      signal.throwIfAborted();
+    }
     if (
       slot.network === "none" &&
       operation === "exec_bounded" &&
@@ -677,9 +722,30 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
       ];
     return { ...base, runtime, ...(await remote(vm, args, signal)) };
   }
-  async function run(p, known) {
-    if (!p && pending) return;
+  async function run(p, known, disconnected) {
+    // The runtime probes every five seconds, including during long tools.
+    // Only a confirmed worker's read-only inventory check can bypass the queue.
+    if (workloads && p?.operation === "state" && slot?.confirmed)
+      return operate(p, AbortSignal.timeout(11500), known);
+    const expired = slot && now() >= slot.expires;
+    const cleanup =
+      p?.surface_id === runtime &&
+      p.sandbox_id === slot?.sandbox &&
+      !("sealed_operation_credential" in p) &&
+      ["terminate", "suspend"].includes(p.operation);
+    if (!p && pending && !expired) return;
+    const limit = workloadLimit(p);
+    if (workloads) {
+      if (expired || cleanup) {
+        // Revoke queued as well as in-flight work before serialized teardown.
+        cancel.abort();
+        cancel = new AbortController();
+      } else if (!limit) throw busy();
+    }
     if (pending >= 6) throw busy();
+    const deadline = limit && now() + limit;
+    const revoked = cancel.signal;
+    if (limit) workloads++;
     pending++;
     const previous = tail;
     let release;
@@ -689,16 +755,39 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
     const signal = AbortSignal.timeout(11500);
     try {
       await previous;
+      if (limit) {
+        const remaining = deadline - now();
+        if (remaining <= 0) throw busy();
+        const signals = [revoked, AbortSignal.timeout(remaining)];
+        if (disconnected) signals.push(disconnected);
+        const work = AbortSignal.any(signals);
+        work.throwIfAborted();
+        // Charge queue time against the tool budget; keep inventory short.
+        return await operate(
+          p,
+          AbortSignal.any([AbortSignal.timeout(11500), work]),
+          known,
+          { signal: work, deadline },
+        );
+      }
       signal.throwIfAborted();
       if (p) return await operate(p, signal, known);
       if (slot && now() >= slot.expires) {
         // Revocation ends compute, not the disk. Keep the existing bounded
         // suspended retention window even if the controller is offline.
         if (slot.role === "workspace" && slot.confirmed && !slot.suspended)
-          await operate({ operation: "suspend", surface_id: runtime, sandbox_id: slot.sandbox }, signal);
+          await operate(
+            {
+              operation: "suspend",
+              surface_id: runtime,
+              sandbox_id: slot.sandbox,
+            },
+            signal,
+          );
         else await remove(await inventory(signal), signal);
       }
     } finally {
+      if (limit) workloads--;
       pending--;
       release();
     }
@@ -721,10 +810,10 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
       slot?.name === vm.name &&
       slot.marker === vm.info.comment &&
       (!slot.created || slot.created === vm.info.createdAt),
-    async request(params, known) {
+    async request(params, known, disconnected) {
       try {
         requireValid(params && typeof params === "object");
-        return { result: await run(params, known) };
+        return { result: await run(params, known, disconnected) };
       } catch (err) {
         const data = err instanceof Refusal ? err.data : unavailable().data;
         return { error: { code: -32000, message: data.message, data } };

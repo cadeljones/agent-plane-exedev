@@ -49,7 +49,7 @@ class Bridge(http.server.BaseHTTPRequestHandler):
             return self.send_error(400)
         payload = json.dumps(dict(path=self.path, body=self.rfile.read(size).decode()), ensure_ascii=False).encode()
         publish_chunks("request", payload)
-        for _ in range(3000):
+        for _ in range(13200 if self.path == "/v1/tools" else 3000):
             if Path("answer").exists():
                 break
             time.sleep(.05)

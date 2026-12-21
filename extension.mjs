@@ -1,4 +1,29 @@
 import { readFileSync } from "node:fs";
+import { request } from "node:http";
+
+// Node fetch's default headers timeout is shorter than a workspace tool.
+function workspaceTool(url, signal, body) {
+  return new Promise((resolve, reject) => {
+    const req = request(url, { method: "POST", signal }, (res) => {
+      res.on("error", reject);
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        text += chunk;
+        if (text.length > 3 * 1024 * 1024 + 4096)
+          res.destroy(Error("Workspace response too large"));
+      });
+      res.on("end", () => {
+        if (res.statusCode !== 200)
+          reject(Error(`Workspace HTTP ${res.statusCode}`));
+        else resolve(text);
+      });
+    });
+    req.on("error", reject);
+    req.setTimeout(670000, () => req.destroy(Error("Workspace timeout")));
+    req.end(body);
+  });
+}
 export default function extension(pi) {
   const { model_id: id, sandbox } = JSON.parse(readFileSync("config.json"));
   const endpoint = "http://127.0.0.1:18267";
@@ -39,13 +64,13 @@ export default function extension(pi) {
         additionalProperties: false,
       },
       async execute(_, args, signal) {
-        const res = await fetch(`${endpoint}/v1/tools`, {
-          method: "POST",
-          signal,
-          body: JSON.stringify({ tool: name, arguments: args }),
-        });
-        if (!res.ok) throw Error(`Workspace HTTP ${res.status}`);
-        const result = await res.json();
+        const result = JSON.parse(
+          await workspaceTool(
+            `${endpoint}/v1/tools`,
+            signal,
+            JSON.stringify({ tool: name, arguments: args }),
+          ),
+        );
         return {
           content: [{ type: "text", text: JSON.stringify(result) }],
           details: {},

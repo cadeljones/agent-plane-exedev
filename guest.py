@@ -19,39 +19,81 @@ def directory(parent, name):
 
 
 def execute(args):
+    workload = "deadline_ms" in args
+    duration = args["timeout_ms"] / 1000
+    if workload:
+        duration = min(duration, args["deadline_ms"] / 1000 - time.time())
+        if duration <= 0:
+            raise ValueError()
+        # Unwind through cleanup on disconnect. selectors swallows InterruptedError.
+        def interrupted(signum, frame):
+            raise SystemExit(2)
+        signal.signal(signal.SIGHUP, interrupted)
+        signal.signal(signal.SIGTERM, interrupted)
+    deadline = time.monotonic() + duration
     proc = subprocess.Popen(args["command"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, start_new_session=True)
     streams = {"stdout": bytearray(), "stderr": bytearray()}
     limit = args["max_output_bytes"]
-    deadline = time.monotonic() + args["timeout_ms"] / 1000
+    heartbeat = time.monotonic() + 15
     timed_out = truncated = False
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
         selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
         try:
-            while selector.get_map():
-                ready = selector.select(max(0, deadline - time.monotonic()))
-                if not ready or time.monotonic() >= deadline:
+            while selector.get_map() or proc.poll() is None:
+                now = time.monotonic()
+                if now >= deadline:
                     raise subprocess.TimeoutExpired(proc.args, 0)
+                # Keep the streaming SSH fetch alive even for silent jobs.
+                if now >= heartbeat:
+                    print("", flush=True)
+                    heartbeat = now + 15
+                wait = min(deadline, heartbeat) - now
+                if not selector.get_map():
+                    try:
+                        proc.wait(timeout=wait)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    break
+                ready = selector.select(wait)
                 for key, _ in ready:
                     block = os.read(key.fd, 16384)
                     if not block:
                         selector.unregister(key.fileobj)
                         continue
-                    truncated |= len(block) > limit
-                    streams[key.data].extend(block[:limit])
-                    limit = max(0, limit - len(block))
-            proc.wait(timeout=max(0, deadline - time.monotonic()))
+                    stream = streams[key.data]
+                    available = limit - len(stream) if workload else limit
+                    truncated |= len(block) > available
+                    stream.extend(block[:available])
+                    if not workload:
+                        limit = max(0, limit - len(block))
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:
             try:
+                if workload and proc.poll() is None:
+                    # Give sudo a chance to forward termination across the
+                    # UID boundary before killing the local process group.
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             proc.wait()
+    output = {}
+    for name, data in streams.items():
+        text = data.decode("utf8", "replace")
+        if workload:
+            encoded = text.encode()
+            truncated |= len(encoded) > limit
+            text = encoded[:limit].decode("utf8", "ignore")
+        output[name] = text
     return dict(exit_code=None if timed_out else proc.returncode, timed_out=timed_out,
-                truncated=truncated, **{k: v.decode("utf8", "replace") for k, v in streams.items()})
+                truncated=truncated, **output)
 
 
 def run(args):

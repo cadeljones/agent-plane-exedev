@@ -12,7 +12,7 @@ export function fixture(cwd) {
   const f = { commands: [], vm: null };
   const api = exedev({
     token: "fixture-only",
-    fetch: async (_, { body }) => {
+    fetch: async (_, { body, signal }) => {
       f.commands.push(body);
       const json = (value) => Response.json(value);
       if (body === "ls") {
@@ -40,6 +40,10 @@ export function fixture(cwd) {
         f.vm.status = "paused";
         return json(f.vm);
       }
+      if (f.vm && body === `resume ${f.vm.vm_name}`) {
+        f.vm.status = "running";
+        return json(f.vm);
+      }
       if (body === `rm ${f.vm?.vm_name}`) {
         const name = f.vm.vm_name;
         f.vm = null;
@@ -53,7 +57,11 @@ export function fixture(cwd) {
           if (!data || !body.includes(guest))
             throw Error("Unexpected guest program");
           const args = JSON.parse(Buffer.from(data, "base64"));
-          if (
+          if (f.guestCommand && args.command) {
+            // Only the workload tests map guest-only sudo/netns invocations
+            // to fixed, unprivileged fixture commands.
+            args.command = f.guestCommand({ ...args });
+          } else if (
             args.command &&
             ![
               "/bin/echo",
@@ -67,18 +75,33 @@ export function fixture(cwd) {
           try {
             ({ stdout } = await run(
               "python3",
-              ["-I", "-c", Buffer.from(guest, "base64").toString(), data],
-              { cwd, timeout: 3000 },
+              [
+                "-I",
+                "-c",
+                Buffer.from(guest, "base64").toString(),
+                Buffer.from(JSON.stringify(args)).toString("base64"),
+              ],
+              {
+                cwd,
+                signal,
+                timeout: f.timeout ?? 3000,
+                maxBuffer: 4 * 1024 * 1024,
+              },
             ));
           } catch (e) {
             code = e.code;
           }
         }
+        const frames = [];
+        const bytes = Buffer.from(stdout);
+        for (let i = 0; i < bytes.length; i += 32768)
+          frames.push(
+            JSON.stringify({
+              stdout: bytes.subarray(i, i + 32768).toString("base64"),
+            }),
+          );
         return new Response(
-          JSON.stringify({ stdout: Buffer.from(stdout).toString("base64") }) +
-            "\n" +
-            JSON.stringify({ exit_code: code }) +
-            "\n",
+          frames.join("\n") + "\n" + JSON.stringify({ exit_code: code }) + "\n",
           { headers: { "content-type": "application/x-ndjson" } },
         );
       }

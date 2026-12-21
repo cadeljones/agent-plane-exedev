@@ -2,7 +2,7 @@ import { createServer } from "node:net";
 import { chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { exedev } from "@exedev/sdk";
-import { provider } from "./provider.mjs";
+import { provider, workloadLimit } from "./provider.mjs";
 
 export function listen(backend, path) {
   const server = createServer((socket) => {
@@ -15,9 +15,16 @@ export function listen(backend, path) {
       if (text.length > 230000) return socket.destroy();
       if (!text.includes("\n")) return;
       socket.off("data", receive);
-      socket.pause();
       try {
-        socket.end(JSON.stringify(await backend.request(JSON.parse(text))));
+        const params = JSON.parse(text);
+        const limit = workloadLimit(params);
+        const client = new AbortController();
+        if (limit) {
+          socket.setTimeout(limit + 13000);
+          socket.once("close", () => client.abort());
+        } else socket.pause();
+        const reply = await backend.request(params, client.signal);
+        socket.end(JSON.stringify(reply));
       } catch {
         socket.destroy();
       }

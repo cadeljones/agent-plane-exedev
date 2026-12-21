@@ -42,6 +42,15 @@ owns the authenticated mTLS preview tunnel. The driver serves one bounded
 HTTP request per connection (24 KB request, 45 KB response, no upgrades).
 `preview_tunnel` is not a standalone public plugin RPC.
 
+On the private driver socket only, signed setup, resume and command execution
+use the remaining worker lease (at most one hour). Workspace tools get at
+most 600 seconds within that lease. The provider checks inventory during
+long tools and cancels queued and active work on suspension or termination.
+The guest drains both streams independently, retaining 256 KiB plus up to
+four bytes per stream so the runtime can mark truncation at a UTF-8 boundary.
+Noisy setup and resume hooks still have to exit successfully. Large scripts
+and tool inputs are staged in chunks under the guest login directory.
+
 ## Offline validation
 
 Node 24.12+, Python 3, Linux. From this directory:
@@ -49,10 +58,11 @@ Node 24.12+, Python 3, Linux. From this directory:
 ```sh
 npm ci --ignore-scripts
 npm test
+AP_LONG_TEST=1 npm test  # optional: run the silent tool for 121 seconds
 node test/upstream.mjs
 ```
 
-The third command needs Docker and the stock provisioner image:
+The last command needs Docker and the stock provisioner image:
 
 ```sh
 docker build -t local/ap-provisioner:aaa4052 /path/to/agent-plane/apps/provisioner
