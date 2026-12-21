@@ -1,11 +1,18 @@
 # Agent Plane exe.dev surface
 
-External JSON-RPC compute plugin plus a trusted `driver` for signed execution.
-Stock `speedshop/agent-plane` at `aaa4052` supports explicit plugin operations.
-For hosted sessions use the matching external driver runtime
-(speedshop/agent-plane#387) and the pinned `agent-plane-remote-bridge`.
-This is a single-operator Linux deployment. Each hosted harness gets a
-standalone VM. The first workspace tool starts a second VM on demand.
+This experimental compute provider runs Agent Plane harnesses and workspaces
+on separate disposable [exe.dev](https://exe.dev) VMs. The control plane stays
+online, and the first workspace tool can start a second VM on demand.
+
+The JSON-RPC plugin supports explicit compute operations on stock Agent Plane
+at `aaa4052`. Signed workloads use the external driver proposed in
+[speedshop/agent-plane#387](https://github.com/speedshop/agent-plane/pull/387)
+and the pinned [remote bridge](https://github.com/cadeljones/agent-plane-remote-bridge).
+
+The [live integration probe](test/elastic.mjs) passed with Pi, Codex and Claude
+Code using the same driver. It exercised real inference, remote tool calls,
+session file persistence, workspace suspend/wake and cleanup with an isolated
+issuer and inference relay. This is a single-operator Linux setup.
 
 ## How it works
 
@@ -91,7 +98,7 @@ Observed on the `agent-plane` VM with this revision:
   registry. The test uses `PROVISIONER_COMPUTE_SURFACES` and a read-only plugin
   mount; it does not enroll a production surface.
 
-## Live deployment
+## Stock provisioner test and controller setup
 
 **Verified 2026-12-21** against exe.dev with the stock `aaa4052` provisioner
 in a disposable container. The guest hostname matched the new standalone VM
@@ -107,7 +114,7 @@ From an authenticated **client** terminal, send a fresh dedicated token over
 SSH (the installer checks inventory access and refuses to overwrite a file):
 
 ```sh
-ssh exe.dev ssh-key generate-api-key --json --label=agent-plane-orchestrator --cmds=new,ls,ssh,rm,pause,resume,cp,resize,restart,stat,tag,egress,whoami --exp=never | ssh agent-plane.exe.xyz 'cd ~/agent-plane-exedev && bin/node install-token.mjs'
+ssh exe.dev ssh-key generate-api-key --json --label=agent-plane-orchestrator --cmds=new,ls,ssh,rm,pause,resume,cp,resize,restart,stat,tag,egress,whoami --exp=never | ssh "${CONTROLLER:?Set CONTROLLER to your own SSH destination}" 'cd ~/agent-plane-exedev && bin/node install-token.mjs'
 ```
 
 Then on the controller:
