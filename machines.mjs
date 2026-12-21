@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 const helper = readFileSync(new URL("./guest.py", import.meta.url));
+const relay = readFileSync(new URL("./egress.py", import.meta.url));
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const repository = /^[A-Za-z0-9_-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/;
 
@@ -22,7 +23,7 @@ export function placement(p, env, now) {
   const plan = { harness, cpus, memory_mib, expires: expires * 1000 };
   if (!harness) {
     requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
-    requireValid(!p.image_id && !p.network, "unsupported_operation");
+    requireValid(!p.network, "unsupported_operation");
     if (p.repository && !p.snapshot_id) {
       requireValid(typeof p.repository === "string" && repository.test(p.repository));
       plan.source = readFileSync(join(env.STATE_DIRECTORY, "sources", `${p.repository}.tar.gz`));
@@ -102,7 +103,25 @@ test -z "$(sudo -n ip -n ap route show)"
 test -x /opt/ap-helper.py`, signal);
 }
 
-export async function run(vm, p, expires, signal, memory) {
+function relayCommand(action, network) {
+  const encoded = Buffer.from(JSON.stringify(network)).toString("base64");
+  requireValid(encoded.length <= 16384);
+  return `python3 -I /opt/ap-egress.py ${action} ${encoded}`;
+}
+
+export async function configureNetwork(vm, network, signal) {
+  requireValid(["none", "public", "allowlist"].includes(network?.mode) &&
+    !network.allow_private?.length, "unsupported_operation");
+  const check = relayCommand("check", network);
+  await vm.writeFile("ap-egress.py", relay, { signal, mode: 0o600 });
+  await ssh(vm, `set -eu
+sudo -n install -m 555 ap-egress.py /opt/ap-egress.py
+rm ap-egress.py
+${check}`, signal);
+  await vm.egress(network.mode === "none" ? "integrations" : "all", { signal });
+}
+
+export async function run(vm, p, expires, signal, memory, network) {
   const args = { operation: p.operation };
   if (p.operation === "exec_bounded") {
     const { command, timeout_ms = 5000, max_output_bytes = 32768 } = p;
@@ -124,11 +143,13 @@ export async function run(vm, p, expires, signal, memory) {
     }
   }
   const file = `job-${randomUUID()}`;
+  const launch = network && p.operation === "exec_bounded" ? relayCommand("run", network) :
+    "/usr/sbin/ip netns exec ap runuser -u nobody -- python3 -I /opt/ap-helper.py";
   await vm.writeFile(file, JSON.stringify(args), { signal, mode: 0o600 });
   const text = await ssh(vm, `trap 'rm -f ${file}' EXIT
 sudo -n systemd-run --quiet --collect --pipe --wait -p MemoryMax=${memory}M -p MemorySwapMax=0 \
   -p KillMode=control-group -p RuntimeMaxSec=${Math.max(1, Math.ceil((expires-Date.now())/1000))} \
-  /usr/sbin/ip netns exec ap runuser -u nobody -- python3 -I /opt/ap-helper.py < ${file}`, signal);
+  ${launch} < ${file}`, signal);
   const result = JSON.parse(text);
   if (result.timed_out) result.exit_code = 124;
   return result;

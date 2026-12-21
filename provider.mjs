@@ -1,13 +1,14 @@
 import { randomBytes, createHash } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { initialize, placement, requireValid, run, suspend, wake } from "./machines.mjs";
+import { configureNetwork, initialize, placement, requireValid, run, suspend, wake } from "./machines.mjs";
+import { resolveImage } from "./images.mjs";
 
 const tag = "ap-native-worker";
 export const computeOperations = Object.freeze(["create", "terminate", "state",
-  "exec_bounded", "read_file", "write_file", "suspend", "wake", "snapshot"]);
-const operations = new Set([...computeOperations, "place_harness"]);
+  "exec_bounded", "read_file", "write_file", "suspend", "wake", "snapshot", "egress_policy"]);
+const operations = new Set([...computeOperations, "prepare_image", "place_harness"]);
 
 function identityDigest(value) {
   requireValid(typeof value === "string" && value.trim() && value.length <= 1024 && !value.includes("\0"));
@@ -29,6 +30,17 @@ export function provider(api, env, now = Date.now) {
   const slots = new Map();
   const locks = new Map();
   const active = new Map();
+  function preparationPath(image) {
+    return join(dir, "prepared", createHash("sha256").update(image).digest("hex"));
+  }
+  function ready(image) {
+    try { return readFileSync(preparationPath(image), "utf8") === image; }
+    catch (err) {
+      if (err.code === "ENOENT") return false;
+      throw err;
+    }
+  }
+  const advertised = env.AP_OCI_REPOSITORY ? [...computeOperations, "prepare_image"] : computeOperations;
   const path = id => join(dir, `${id}.json`);
   for (const name of readdirSync(dir).filter(n => n.endsWith(".json"))) {
     const slot = JSON.parse(readFileSync(join(dir, name)));
@@ -87,6 +99,7 @@ export function provider(api, env, now = Date.now) {
       "capacity_exhausted");
     const vm = await locate(slot, signal);
     requireValid(vm?.info.status === "running", "sandbox_stopped");
+    if (slot.network) await vm.egress("integrations", { signal });
     await suspend(vm, signal);
     requireValid((await locate(slot, signal))?.info.status === "paused", "snapshot_pending");
     signal.throwIfAborted();
@@ -104,7 +117,7 @@ export function provider(api, env, now = Date.now) {
     requireValid(typeof key === "string" && /^snap-[0-9a-f]{32}$/.test(key));
     return [...slots.values()].find(s => s.snapshot === key);
   }
-  async function create(id, p, signal, parent) {
+  async function create(id, p, signal, parent, probeImage) {
     const binding = createHash("sha256").update(JSON.stringify(p)).digest("hex");
     const existing = slots.get(id);
     if (existing) {
@@ -114,6 +127,12 @@ export function provider(api, env, now = Date.now) {
       return existing.result;
     }
     const plan = placement(p, env, now());
+    if (probeImage) plan.image = probeImage;
+    if (p.image_id != null) {
+      requireValid(!parent && !plan.harness);
+      plan.image = resolveImage(env, p.image_id);
+      requireValid(ready(plan.image), "unauthorized_operation");
+    }
     requireValid([...slots.values()].filter(s => s.name && !s.retired && !s.snapshot).length < capacity, "capacity_exhausted");
     const slot = { id, binding, expires: plan.expires, harness: plan.harness, memory: plan.memory_mib,
       identity: identityDigest(p.identity ?? id),
@@ -147,6 +166,24 @@ export function provider(api, env, now = Date.now) {
   }
   async function request(p, disconnected = new AbortController().signal) {
     requireValid(p.surface_id === "exedev" && operations.has(p.operation));
+    if (p.operation === "prepare_image") {
+      const key = p.image_digest;
+      const image = resolveImage(env, key, p.oci_layout_path);
+      return exclusive(`image:${key}`, async () => {
+        if (!ready(image)) {
+          const id = `probe-${randomBytes(16).toString("hex")}`;
+          const signal = AbortSignal.any([disconnected, AbortSignal.timeout(120000)]);
+          await exclusive(id, async () => {
+            await create(id, { operation: "create", sandbox_id: id,
+              expires_at: Math.floor(now() / 1000) + 150 }, signal, null, image);
+            await retire(id);
+          });
+          mkdirSync(join(dir, "prepared"), { recursive: true, mode: 0o700 });
+          writeFileSync(preparationPath(image), image, { mode: 0o600, flush: true });
+        }
+        return { image_id: key, ready: true };
+      });
+    }
     const id = p.harness_id ?? p.sandbox_id ?? p.snapshot_id;
     requireValid(typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id));
     if (/^snap-[0-9a-f]{32}$/.test(id)) {
@@ -219,6 +256,7 @@ export function provider(api, env, now = Date.now) {
         const vm = await locate(slot, bounded);
         requireValid(vm, "sandbox_missing");
         if (p.operation === "suspend") {
+          if (slot.network) await vm.egress("integrations", { signal: bounded });
           if (vm.info.status !== "paused") await suspend(vm, bounded);
           requireValid((await locate(slot, bounded))?.info.status === "paused", "suspend_pending");
           if (slot.identity) save({ ...slot, identity: null, binding: null,
@@ -240,6 +278,7 @@ export function provider(api, env, now = Date.now) {
           const deadline = AbortSignal.any([bounded, AbortSignal.timeout(expires - now())]);
           if (slot.identity) save({ ...slot, identity: null, binding: null, revoked });
           await wake(vm, deadline);
+          if (slot.network) await configureNetwork(vm, slot.network, deadline);
           deadline.throwIfAborted();
           save({ ...slot, binding: null, identity, revoked, expires });
           return { sandbox_id: id, state: "running" };
@@ -247,7 +286,17 @@ export function provider(api, env, now = Date.now) {
         requireValid(slot.identity && vm.info.status === "running", "sandbox_stopped");
         if (p.identity !== undefined)
           requireValid(identityDigest(p.identity) === slot.identity, "unauthorized_operation");
-        return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory) };
+        if (p.operation === "egress_policy") {
+          // A failed restriction must not leave the previous relay available.
+          if (slot.network) {
+            save({ ...slot, network: null });
+            await vm.egress("integrations", { signal: bounded });
+          }
+          await configureNetwork(vm, p.network, bounded);
+          save({ ...slot, network: p.network.mode === "none" ? null : p.network });
+          return { sandbox_id: id, applied: true };
+        }
+        return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory, slot.network) };
       } finally { active.delete(id); }
     });
   }
@@ -266,5 +315,5 @@ export function provider(api, env, now = Date.now) {
     }
     await Promise.all(work);
   }
-  return { request, sweep };
+  return { request, sweep, advertised };
 }

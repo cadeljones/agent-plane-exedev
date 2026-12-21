@@ -34,7 +34,7 @@ export function credentials(env) {
     async authorize(params) {
       const { operation, sandbox_id, operation_id, compartment, sealed_operation_credential: envelope } = params;
       if (!("sealed_operation_credential" in params)) {
-        requireValid(!requireAll && operation !== "create", denied);
+        requireValid(!requireAll && !["create", "prepare_image"].includes(operation), denied);
         return;
       }
       const now = Math.floor(Date.now() / 1000);

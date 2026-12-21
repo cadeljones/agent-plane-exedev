@@ -16,10 +16,11 @@ export async function dispatch(backend, request, signal) {
   const { jsonrpc, id, method, params } = request ?? {};
   if (jsonrpc !== "2.0" || !["number", "string"].includes(typeof id) ||
       typeof method !== "string") return failure(null, "invalid_request", -32600);
+  const operations = backend?.advertised ?? computeOperations;
   if (method === "surface.capabilities" && (!params?.surface_id || params.surface_id === "exedev"))
-    return { jsonrpc, id, result: { operations: computeOperations } };
+    return { jsonrpc, id, result: { operations } };
   const op = method.slice("surface.".length);
-  if (!method.startsWith("surface.") || !computeOperations.includes(op))
+  if (!method.startsWith("surface.") || !operations.includes(op))
     return failure(id, "unsupported_operation", -32601);
   if (params?.operation !== op || params.surface_id !== "exedev" ||
       "harness_id" in params || "runtime_control" in params ||

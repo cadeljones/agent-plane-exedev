@@ -1,10 +1,11 @@
-# Native exe.dev compute surface (development)
+# Native exe.dev compute surface
 
-Targets Agent Plane `4f27fb7`. The provisioner sends v1 JSON-RPC directly
+Tested with Agent Plane `ad88255`. The provisioner sends v1 JSON-RPC directly
 to a private Unix socket. Only the service receives the exe.dev management
 credential. The executable `plugin` is a thin stdio client for `ap surface verify`.
 
-Use Linux with systemd and Node 24.12+ on the provider host. Install the
+Use Linux with systemd and Node 24.12+ on the provider host. Tests also
+require Python 3.10+. Install the
 checkout at `~/exedev-native` for the example service. Use a dedicated user
 and fresh state directory. `npm test` uses a simulated SDK.
 
@@ -19,8 +20,13 @@ systemctl --user enable --now exedev-native.service
 
 Mount `$XDG_RUNTIME_DIR/ap-native` read-only at `/run/ap-native` inside
 the provisioner, matching the provider UID (directory 0700, socket 0600).
-The socket grants compute access. Register `surface.json` with the provisioner's
+The socket grants compute access. Register the descriptor with the provisioner's
 authenticated `POST /v1/surfaces`. The provisioner does not need Node.
+On stock `ad88255`, generate a descriptor without signed snapshot support:
+
+```sh
+jq '.operations -= ["snapshot"]' surface.json > /tmp/exedev-stock.json
+```
 By default leave broker surface credentials unset. The provider rejects
 sealed requests unless the optional verifier below is configured.
 
@@ -40,8 +46,24 @@ CLI verifier's sandbox-ID placeholder the provider generates a fresh identity
 locally. The private socket authorizes operations; identity is not a bearer token.
 Stage trusted archives without a leading directory under
 `$STATE_DIRECTORY/sources/OWNER/REPO.tar.gz`. The guest requires Python 3,
-sudo, iproute2, runuser and tar. Workload commands run without external
-network access. Unsupported: public networking, harness placement and previews.
+sudo, iproute2, runuser and tar. Workloads start offline. Harness placement
+and preview tunnels are not advertised.
+
+## Network access
+
+`egress_policy` takes the broker's normalized network object. `none` keeps
+the namespace offline. `allowlist` and `public` enable HTTPS CONNECT to
+public IPv4 destinations on port 443 for proxy-aware commands. Hostnames
+and `*.domain` rules apply to the CONNECT target, not encrypted traffic
+inside a tunnel. DNS results are checked against private ranges and
+`deny_cidrs` before dialing. Private grants are unsupported and rejected.
+Direct connections, arbitrary ports and protocols such as SSH remain offline.
+
+The VM host switches to exe.dev `all` egress while enabled. Workloads keep
+their loopback-only namespace and get a per-command `HTTPS_PROXY`. Suspend
+and snapshot sealing reset the VM to `integrations`; wake restores the
+policy and clones start offline. Omit `egress_policy` from enrollment if
+you need VM-wide integration-only egress or unrestricted TCP networking.
 
 The minimum VM is 2 GiB. Smaller requests use a workload cgroup limit.
 An empty MCP resource request defaults to 1 CPU and 512 MiB. VM billing
@@ -49,6 +71,32 @@ follows physical allocation. When `expires_at` is absent the service uses
 a ten-minute TTL. At `4f27fb7` signed sandbox creation omits `repository`
 and `expires_at`, and signed one-shot commands have an eight-second / 64 KiB
 budget. Use MCP or direct plugin calls when the additional fields are needed.
+
+## Optional OCI base images
+
+Use an operator-approved OCI image index with one Linux/amd64 manifest.
+The index may include other platforms. Mirror the selected manifest and its
+layers to an exe.dev-readable repository **without changing the digest**.
+exe.dev pulls by digest; this plugin does not upload local layers.
+The guest must boot systemd and support the same tools as the default VM.
+
+Set `AP_OCI_REPOSITORY=ghcr.io/boldsoftware/exeuntu` (or your own trusted
+repository) in the service environment, restart, and add `prepare_image` to
+the enrollment operations. Stage the exact index on the provider host:
+
+```sh
+hash=$(sha256sum index.json | cut -d' ' -f1)
+install -Dm600 index.json "$STATE_DIRECTORY/images/$hash/index.json"
+```
+
+Call `prepare_image` with `image_digest: "sha256:<hash>"`. If supplied,
+`oci_layout_path` must match that staged directory. The first call boots and
+removes a billable test VM before returning `ready` and `image_id`. Use the
+returned ID on `create` instead of `snapshot_id`. Readiness is cached by
+repository and manifest digest. Remove the staged index to prevent new uses.
+At `ad88255` this is a direct plugin operation; signed dispatch does not
+select prepared images. With broker verification enabled, preparation also
+requires a sealed grant with a matching sandbox ID and operation ID.
 
 ## Project snapshots
 

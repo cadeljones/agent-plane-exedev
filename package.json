@@ -5,7 +5,7 @@
     "node": ">=24.12"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs && python3 -B -m unittest discover -s test -p '*_test.py'"
   },
   "dependencies": {
     "@exedev/sdk": "0.7.0"
