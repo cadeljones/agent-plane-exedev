@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { configureNetwork, initialize, placement, requireValid, run, suspend, wake } from "./machines.mjs";
 import { resolveImage } from "./images.mjs";
+import { source } from "./source.mjs";
 
 const tag = "ap-native-worker";
 export const computeOperations = Object.freeze(["create", "terminate", "state",
@@ -141,12 +142,14 @@ export function provider(api, env, now = Date.now) {
     save(slot);
     signal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, plan.expires - now()))]);
     try {
+      if (!plan.harness && (!parent || p.ref != null)) Object.assign(plan, await source(p, env, signal));
       const inventory = await api.ls(undefined, { signal });
       const paused = new Set([...slots.values()].filter(s => s.snapshot && !s.retired).map(s => s.name));
       requireValid(inventory.filter(v => v.tags.includes(tag) && !paused.has(v.name)).length < capacity, "capacity_exhausted");
       const memory = Math.max(2048, Math.ceil(plan.memory_mib / 512) * 512);
       const opts = { name: slot.name, standalone: true, cpu: plan.cpus, memory: `${memory}M`,
         egress: plan.harness ? "all" : "integrations", waitUntil: "created", signal };
+      slot.provisioning = true;
       const vm = parent ? await parent.vm.cp({ ...opts, "copy-tags": true }) :
         await api.new({ ...opts, tag, comment: slot.marker, "no-email": true, image: plan.image });
       requireValid(vm.name === slot.name && vm.info.createdAt);
@@ -156,11 +159,13 @@ export function provider(api, env, now = Date.now) {
       signal.throwIfAborted();
       slot.result = plan.harness ? { harness_id: id, status: "starting" } :
         { sandbox_id: id, state: "running", runtime: p.runtime ?? "exedev",
-          resources: { cpus: plan.cpus, memory_mib: plan.memory_mib } };
+          resources: { cpus: plan.cpus, memory_mib: plan.memory_mib },
+          ...(plan.commit ? { commit: plan.commit } : {}) };
       save({ ...slot, ready: true });
       return slot.result;
     } catch (error) {
-      await retire(id);
+      if (!slot.provisioning) save({ id, retired: now() + 3660000 });
+      else await retire(id);
       throw error;
     }
   }

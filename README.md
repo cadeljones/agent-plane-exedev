@@ -1,5 +1,56 @@
 # Native exe.dev compute surface
 
+## Quick start
+
+Use a dedicated Linux account with systemd user services, Git, tar, Node
+24.12+ and npm. Stock exeuntu may need Node installed first. Run the
+installer with the Node executable on your shell PATH; it pins that path
+in the user unit. No management token goes into the provisioner.
+
+```sh
+git clone https://github.com/cadeljones/agent-plane-exedev.git ~/exedev-native
+cd ~/exedev-native
+./install.sh < /path/to/private-exe-token
+node admin.mjs doctor
+node admin.mjs inventory
+```
+
+Mount `$XDG_RUNTIME_DIR/ap-native` read-only at `/run/ap-native` for the
+provisioner. Match its numeric UID with the provider's (the upstream Docker
+image defaults to 10001; set `--user` and make its storage writable by that
+UID if different). Keep the service running after logout using systemd
+lingering. Enroll using a **provisioner broker token**, not the exe.dev key:
+
+```sh
+PROVISIONER_URL=http://127.0.0.1:39010 node admin.mjs enroll < /path/to/provisioner-broker-token
+```
+
+Use the actual loopback address or HTTPS URL. `node admin.mjs descriptor`
+prints the stock registration without making a request. Both commands accept
+`--snapshots`, `--images` and `--offline` (omit HTTPS egress). The default
+is sandbox-only, without signed snapshots. `node admin.mjs retire snap-…`
+permanently removes a retained disk; only retire snapshots no longer in use.
+
+## Repository checkout
+
+Add `AP_GITHUB_REPOSITORIES=owner/repo,another/project` to
+`~/.config/ap-exedev/native.env` and restart `exedev-native.service`.
+Only allow repositories trusted by **all callers of this socket**. For
+private repos install a read-only token at
+`$STATE_DIRECTORY/github/owner/repo.token` with mode 0600. For local sources
+instead maintain `$STATE_DIRECTORY/remotes/owner/repo.git` as a Git mirror.
+The state directory defaults to `~/.local/state/ap-native-workers`.
+
+The provider fetches one requested branch, tag, PR ref or commit (default
+HEAD), and transfers a shallow Git checkout without the controller's remote,
+hooks or credentials. Compressed transfer limit: 32 MiB. Submodules, LFS
+hydration and pushing are not automatic. Static archives work only without
+a requested ref. With `AP_SCRATCH_DIR` set to the provisioner's trusted
+scratch Git directory, explicit `refs/scratch/...` checkouts require the
+caller to supply the authorized `session_id`. Stock MCP does not send it.
+
+## Manual installation and verification
+
 Tested with Agent Plane `ad88255`. The provisioner sends v1 JSON-RPC directly
 to a private Unix socket. Only the service receives the exe.dev management
 credential. The executable `plugin` is a thin stdio client for `ap surface verify`.

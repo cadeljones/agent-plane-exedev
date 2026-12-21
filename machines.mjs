@@ -1,12 +1,10 @@
 import { quote } from "@exedev/sdk";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 
 const helper = readFileSync(new URL("./guest.py", import.meta.url));
 const relay = readFileSync(new URL("./egress.py", import.meta.url));
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-const repository = /^[A-Za-z0-9_-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/;
 
 export function requireValid(ok, code = "invalid_parameters") {
   if (!ok) throw Object.assign(new Error(code), { reason: code });
@@ -24,10 +22,6 @@ export function placement(p, env, now) {
   if (!harness) {
     requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
     requireValid(!p.network, "unsupported_operation");
-    if (p.repository && !p.snapshot_id) {
-      requireValid(typeof p.repository === "string" && repository.test(p.repository));
-      plan.source = readFileSync(join(env.STATE_DIRECTORY, "sources", `${p.repository}.tar.gz`));
-    }
     return plan;
   }
   const b = p.guest_bootstrap;
@@ -82,7 +76,9 @@ sudo -n install -d -m 700 -o nobody /workspace/repo
 test -e /run/netns/ap || sudo -n ip netns add ap
 sudo -n ip -n ap link set lo up
 test -z "$(sudo -n ip -n ap route show)"
-${plan.source ? "sudo -n ip netns exec ap runuser -u nobody -- tar xzf - -C /workspace/repo < source.tar.gz" : ""}`, signal);
+${plan.source ? "sudo -n ip netns exec ap runuser -u nobody -- tar xzf - -C /workspace/repo < source.tar.gz" : ""}
+${plan.commit ? "sudo -n ip netns exec ap runuser -u nobody -- git -C /workspace/repo -c core.hooksPath=/dev/null reset --hard --quiet HEAD" : ""}
+rm -f source.tar.gz`, signal);
 }
 
 export async function suspend(vm, signal) {
