@@ -4,13 +4,19 @@ require "integration/surface_live_dispatch_and_reconciliation_test"
 
 class SurfaceLiveDispatchAndReconciliationTest
   def build_real_plugin_binary(*)
-    path = ENV.fetch("AP_EXE_PLUGIN")
-    [path, Digest::SHA256.file(path).hexdigest]
+    [nil, nil]
+  end
+
+  def exedev_surface_descriptor
+    JSON.parse(File.read(File.expand_path("../surface.json", __dir__)))
   end
 
   def live_call(operation, id, **options)
     @adapter ||= ComputeSurfaceAdapter.new(ComputeSurface.from_h(exedev_surface_descriptor))
     @adapter.invoke!(operation: operation, params: {"sandbox_id" => id}.merge(options.stringify_keys))
+  rescue ComputeSurfaceContract::StructuredError => e
+    warn "#{operation}: #{e.reason_code}"
+    raise
   end
 
   test "live provider reclaims a VM at expiry without a provisioner request" do
@@ -35,6 +41,10 @@ class SurfaceLiveDispatchAndReconciliationTest
     live_call("create", id, **opts)
     live_call("write_file", id, path: "nested/file", content: "café\n")
     assert_equal "café\n", live_call("read_file", id, path: "nested/file")["content"]
+    live_call("suspend", id)
+    assert_equal "stopped", live_call("state", id)["state"]
+    live_call("wake", id, identity: id, expires_at: opts[:expires_at])
+    assert_equal "running", live_call("state", id)["state"]
     r = live_call("exec_bounded", id, command: ["sh", "-c", "cat nested/file; exit 17"])
     assert_equal 17, r["exit_code"]
     assert_equal "café\n", r["stdout"]

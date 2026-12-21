@@ -1,49 +1,48 @@
 # Native exe.dev compute surface (development)
 
-Tested against Agent Plane `f9f617f`. The one-shot `plugin` speaks JSON-RPC and
-connects to a single controller service. Only the service receives the
-exe.dev management credential. No runtime driver or custom harness bridge.
+Targets Agent Plane `4f27fb7`. The provisioner sends v1 JSON-RPC directly
+to a private Unix socket. Only the service receives the exe.dev management
+credential. The executable `plugin` is a thin stdio client for `ap surface verify`.
 
-Use Node 24.12+, `npm ci` and `npm test`. Tests use a simulated SDK.
-For isolated staging use `exedev-provider.service`, the existing token
-installer, and mount the service's runtime directory into the provisioner
-at `/run/ap-native`, accessible only to its service UID. Install Node and
-the executable `plugin` there, and register its SHA256 with surface ID and
-runtime `exedev`, kind `plugin`, tier `elastic`. Use a dedicated service
-account and state directory. Do not point this at legacy worker state.
-
-Sandbox operations: create, state, exec_bounded, read_file, write_file,
-terminate. Stage trusted archives without a leading directory under
-`$STATE_DIRECTORY/sources/OWNER/REPO.tar.gz`. The guest requires Python 3,
-sudo, iproute2, runuser and tar. Workload commands run without external
-network access. Unsupported: snapshots, wake, public networking and previews.
-
-For experimental `place_harness`, configure `AP_CONTROL_ORIGIN` (HTTPS
-origin, no trailing slash) and `AP_GUEST_IMAGES` (JSON map from harness
-name to pinned `registry/image@sha256:...`) in `~/.config/ap-exedev/native.env`.
-Optional `AP_MODEL_UPSTREAM` and `AP_MCP_UPSTREAM` must exactly match
-trusted private endpoints from the provisioner. The raw TCP proxies do
-not add TLS. The harness image needs systemd, an exedev login with sudo,
-`/usr/local/bin/ap-harness-guest` and the matching launcher. The stock
-Pi container alone is insufficient. Session bootstrap, terminal support
-and end-to-end inference still require upstream integration and live verification.
-
-## Paid sandbox checks
-
-Run in an isolated provisioner test container with a fresh SQLite test DB,
-the plugin mounted at `/opt/native/plugin`, Node on the safe PATH, and the
-test service socket mounted as above. Stage a small `acme/demo.tar.gz`.
-The suite uses the upstream signed-controller and MCP tests against real
-VMs, plus timeout, output, expiry and retirement checks. Verify the
-`ap-native-worker` inventory independently before and after the run.
+Use Linux with systemd and Node 24.12+ on the provider host. Install the
+checkout at `~/exedev-native` for the example service. Use a dedicated user
+and fresh state directory. `npm test` uses a simulated SDK.
 
 ```sh
-RAILS_ENV=test bin/rails db:migrate
-RAILS_ENV=test AP_EXE_LIVE=1 AP_EXE_PLUGIN=/opt/native/plugin \
-  bundle exec ruby -Itest /opt/native/test/live.rb \
-  -i '/SandboxMcpService|signed_SandboxesController|live_provider/'
+npm ci
+npm test
+node install-token.mjs < /path/to/private-token
+install -Dm644 exedev-provider.service ~/.config/systemd/user/exedev-native.service
+systemctl --user daemon-reload
+systemctl --user enable --now exedev-native.service
 ```
 
-The minimum VM is 2 GiB. Smaller requests use a workload cgroup memory
-limit inside that VM. An empty MCP resource request defaults to 1 CPU and
-512 MiB of workload memory. VM billing follows the physical allocation.
+Mount `$XDG_RUNTIME_DIR/ap-native` read-only at `/run/ap-native` inside
+the provisioner, matching the provider UID (directory 0700, socket 0600).
+The socket grants compute access. Register `surface.json` with the provisioner's
+authenticated `POST /v1/surfaces`. The provisioner does not need Node.
+Use provider-local authentication: leave broker surface credentials unset.
+Requests with `sealed_operation_credential` are rejected, never silently
+substituted with the service credential. No broker master key is required.
+
+Run the CLI checks where Node and `/run/ap-native/provider.sock` are available.
+The first needs a running service; the second creates a billable VM.
+
+```sh
+ap surface verify "$PWD/plugin" --surface-id exedev --json
+ap surface verify "$PWD/plugin" --surface-id exedev --live --json
+```
+
+Sandbox operations: create, state, exec_bounded, read_file, write_file,
+terminate, suspend and wake. Suspension preserves the disk until lease expiry.
+Wake requires the original identity. Stage trusted archives without a leading directory under
+`$STATE_DIRECTORY/sources/OWNER/REPO.tar.gz`. The guest requires Python 3,
+sudo, iproute2, runuser and tar. Workload commands run without external
+network access. Unsupported: snapshots, public networking, harness placement and previews.
+
+The minimum VM is 2 GiB. Smaller requests use a workload cgroup limit.
+An empty MCP resource request defaults to 1 CPU and 512 MiB. VM billing
+follows physical allocation. When `expires_at` is absent the service uses
+a ten-minute TTL. At `4f27fb7` signed sandbox creation omits `repository`
+and `expires_at`, and signed one-shot commands have an eight-second / 64 KiB
+budget. Use MCP or direct plugin calls when the additional fields are needed.
