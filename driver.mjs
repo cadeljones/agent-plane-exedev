@@ -121,6 +121,27 @@ const isolated = [
   'cd /workspace/repo; exec "$@"',
   "sh",
 ];
+// Only rewrite our own include. Drop prior credentials and hook settings
+// even when the new placement has no identity, preserving user Git settings.
+async function configureGit(p) {
+  const file = "/workspace/.ap-identity";
+  if (!p.git && !p.workspace) return;
+  const setup = `rm -f "$1"
+if test "$2" = yes; then
+  test -d .git || git init -q
+  git config --global --get-all include.path | grep -Fxq "$1" ||
+    git config --global --add include.path "$1"
+fi`;
+  await exec([...isolated, "sh", "-ec", setup, "sh", file, p.git ? "yes" : "no"], "prepare");
+  if (!p.git) return;
+  await exec([
+    ...isolated, "sh", "-ec", p.git_bootstrap, "sh", file, "/workspace/hooks",
+    ...["author", "committer", "co_author"].flatMap((k) => [
+      p.git[k]?.name ?? "", p.git[k]?.email ?? "",
+    ]),
+  ], "prepare");
+}
+
 async function sandbox(p) {
   switch (op) {
     case "create": {
@@ -218,25 +239,7 @@ async function sandbox(p) {
           "prepare",
         );
       }
-      if (p.git) {
-        await exec([...isolated, "git", "init", "-q"], "prepare");
-        await exec(
-          [
-            ...isolated,
-            "sh",
-            "-ec",
-            p.git_bootstrap,
-            "sh",
-            "--global",
-            "/workspace/hooks",
-            ...["author", "committer", "co_author"].flatMap((k) => [
-              p.git[k]?.name ?? "",
-              p.git[k]?.email ?? "",
-            ]),
-          ],
-          "prepare",
-        );
-      }
+      await configureGit(p);
       for (const hook of p.build
         ? ["setup"]
         : p.skip_setup || snapshot_id
@@ -282,6 +285,7 @@ async function sandbox(p) {
         "sh",
         String(p.memory_mib),
       ]);
+      await configureGit(p);
       await exec(
         [
           ...isolated,
