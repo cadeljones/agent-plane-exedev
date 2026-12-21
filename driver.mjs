@@ -142,6 +142,25 @@ fi`;
   ], "prepare");
 }
 
+// Select a repository override before the shell parses any catalog code.
+// Pass the fallback as data so its shebang selects the interpreter.
+async function hook(name, fallback) {
+  const script = `if test -f "$1"; then
+  "$1" </dev/null
+elif test -n "$2"; then
+  tmp=$(mktemp /tmp/ap-catalog.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  printf '%s' "$2" > "$tmp"
+  chmod 0700 "$tmp"
+  case "$2" in
+    '#!'*) "$tmp" </dev/null ;;
+    *) /bin/sh "$tmp" </dev/null ;;
+  esac
+fi
+sync`;
+  await exec([...isolated, "sh", "-ec", script, "sh", `.agents/${name}`, fallback || ""], "prepare");
+}
+
 async function sandbox(p) {
   switch (op) {
     case "create": {
@@ -240,20 +259,12 @@ async function sandbox(p) {
         );
       }
       await configureGit(p);
-      for (const hook of p.build
+      for (const name of p.build
         ? ["setup"]
         : p.skip_setup || snapshot_id
           ? ["resume"]
           : ["setup", "resume"])
-        await exec(
-          [
-            ...isolated,
-            "sh",
-            "-ec",
-            `if test -f .agents/${hook}; then .agents/${hook}; else ${p[hook] || ":"}\nfi`,
-          ],
-          "prepare",
-        );
+        await hook(name, p[name]);
       return ok;
     }
     case "seal_snapshot": {
@@ -286,15 +297,7 @@ async function sandbox(p) {
         String(p.memory_mib),
       ]);
       await configureGit(p);
-      await exec(
-        [
-          ...isolated,
-          "sh",
-          "-ec",
-          `if test -f .agents/resume; then .agents/resume; else ${p.resume || ":"}\nfi`,
-        ],
-        "prepare",
-      );
+      await hook("resume", p.resume);
       return ok;
     case "run":
       return exec([...isolated, "sh", "-c", p.command], "run");

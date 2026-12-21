@@ -157,7 +157,7 @@ test("wake runs a noisy resume under the new lease and rejects a failed hook", a
   for (const failure of [false, true]) {
     await invoke("suspend");
     f.guestCommand = (args) => {
-      if (args.command.at(-1).includes(".agents/resume")) {
+      if (args.command.includes(".agents/resume")) {
         hook = args;
         return [
           "python3",
