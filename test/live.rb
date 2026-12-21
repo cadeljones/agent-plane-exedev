@@ -20,6 +20,31 @@ class SurfaceLiveDispatchAndReconciliationTest
     @adapter.invoke!(operation: operation, params: {"sandbox_id" => id}.merge(options.stringify_keys))
   end
 
+  test "live provider rotates identity through the provisioner lifecycle" do
+    ComputeSurfaceRegistry.configure!([ComputeSurface.from_h(exedev_surface_descriptor)])
+    id = SecureRandom.hex(16)
+    original = SecureRandom.hex(16)
+    live_call("create", id, runtime: "exedev", identity: original, expires_at: Time.now.to_i + 180)
+    sb = ManagedSandbox.create!(sandbox_id: id, session_id: "live-life", mode: "interactive",
+      status: "running", compute_surface: "exedev", endpoint_url: "sandbox://#{id}")
+    %w[proof .agent-plane-identity .sandbox-token].each do |path|
+      live_call("write_file", id, path: path, content: "fixture")
+    end
+    SandboxLifecycleService.suspend!(sb)
+    assert_equal "stopped", live_call("state", id)["state"]
+    assert_raises(ComputeSurfaceContract::StructuredError) { live_call("read_file", id, path: "proof") }
+    assert_raises(ComputeSurfaceContract::StructuredError) { live_call("wake", id, identity: original) }
+    SandboxLifecycleService.wake!(sb)
+    assert_equal "running", live_call("state", id)["state"]
+    assert_equal "fixture", live_call("read_file", id, path: "proof")["content"]
+    result = live_call("exec_bounded", id, command: ["sh", "-c", "test ! -e .agent-plane-identity && test ! -e .sandbox-token"])
+    assert_equal 0, result["exit_code"]
+    SandboxLifecycleService.archive!(sb)
+    assert_equal "missing", live_call("state", id)["state"]
+  ensure
+    live_call("terminate", id) if id
+  end
+
   test "live provider reclaims a VM at expiry without a provisioner request" do
     id = SecureRandom.hex(16)
     expiry = Time.now.to_i + 35
