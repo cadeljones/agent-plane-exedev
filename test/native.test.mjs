@@ -18,6 +18,7 @@ function fixture(t) {
       const vm = { name: opts.name, tags: [opts.tag], files: {}, commands: [],
         info: { comment: opts.comment, createdAt: "today", status: "running", egressPolicy: opts.egress },
         async pause() { this.info.status = "paused"; },
+        async resume() { this.info.status = "running"; },
         async cp(copy) { return api.new({ ...copy, tag: opts.tag, comment: opts.comment }); },
         async waitUntilReady() {},
         async writeFile(path, value) { this.files[path] = value; },
@@ -93,6 +94,32 @@ test("an interrupted publication cannot strand a candidate after restart", async
   await service.request(create);
   await service.request({ ...create, operation: "snapshot" });
   expire(3601000);
+  await start().sweep();
+  assert.equal(machines.size, 0);
+});
+
+test("wake rotates identities across restarts and fences a failed resume", async t => {
+  const { start, machines, sandbox, expire } = fixture(t);
+  const call = (operation, identity, opts) => start().request({ ...sandbox, operation, identity, ...opts });
+  await call("create", "first");
+  await call("suspend");
+  const [vm] = machines.values();
+  await assert.rejects(call("wake", "first"), /unauthorized/);
+  await assert.rejects(call("wake", "next", { expires_at: sandbox.expires_at + 1 }));
+  assert.equal(vm.info.status, "paused");
+  const ssh = vm.ssh;
+  vm.ssh = async () => ({ exitCode: 1 });
+  await assert.rejects(call("wake", "next"), /guest_operation_failed/);
+  assert.equal((await call("state")).state, "stopped");
+  await assert.rejects(call("read_file", undefined, { path: "proof" }), /sandbox_stopped/);
+  vm.ssh = ssh;
+  await call("wake", "next");
+  await assert.rejects(call("read_file", "first", { path: "proof" }), /unauthorized/);
+  await assert.rejects(call("wake", "third"), /unauthorized/);
+  await call("suspend");
+  await assert.rejects(call("wake", "first"), /unauthorized/);
+  await call("wake", sandbox.sandbox_id);
+  expire();
   await start().sweep();
   assert.equal(machines.size, 0);
 });

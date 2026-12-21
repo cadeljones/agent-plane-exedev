@@ -84,8 +84,11 @@ test -z "$(sudo -n ip -n ap route show)"
 ${plan.source ? "sudo -n ip netns exec ap runuser -u nobody -- tar xzf - -C /workspace/repo < source.tar.gz" : ""}`, signal);
 }
 
-export async function seal(vm, signal) {
-  await ssh(vm, "set -eu; rm -f -- job-* source.tar.gz ap-helper.py; sync", signal);
+export async function suspend(vm, signal) {
+  await ssh(vm, `set -eu
+sudo -n runuser -u nobody -- rm -f -- /workspace/repo/.agent-plane-identity /workspace/repo/.sandbox-token
+rm -f -- job-* source.tar.gz ap-helper.py
+sync`, signal);
   await vm.pause({ signal });
 }
 

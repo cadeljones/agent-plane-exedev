@@ -34,7 +34,11 @@ ap surface verify "$PWD/plugin" --surface-id exedev --live --json
 
 Sandbox operations: create, state, exec_bounded, read_file, write_file,
 terminate, suspend, wake and snapshot. Suspension preserves the disk until lease expiry.
-Wake requires the original identity. Stage trusted archives without a leading directory under
+Suspend clears the workspace identity files and revokes the previous identity.
+Wake takes a fresh identity and cannot extend the original lease. For the
+CLI verifier's sandbox-ID placeholder the provider generates a fresh identity
+locally. The private socket authorizes operations; identity is not a bearer token.
+Stage trusted archives without a leading directory under
 `$STATE_DIRECTORY/sources/OWNER/REPO.tar.gz`. The guest requires Python 3,
 sudo, iproute2, runuser and tar. Workload commands run without external
 network access. Unsupported: public networking, harness placement and previews.
