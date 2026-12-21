@@ -6,6 +6,7 @@ import { configureNetwork, initialize, placement, requireValid, run, scratch, st
 import { resolveImage } from "./images.mjs";
 import { source } from "./source.mjs";
 import { previews } from "./preview.mjs";
+import { harnesses } from "./harness.mjs";
 
 const tag = "ap-native-worker";
 export const computeOperations = Object.freeze(["create", "terminate", "state",
@@ -44,7 +45,15 @@ export function provider(api, env, now = Date.now) {
     }
   }
   const tunnels = previews(env);
+  const hosts = harnesses(env, (session, operation, args, signal) => {
+    const {workspace, claims} = session;
+    const slot = slots.get(workspace);
+    requireValid(slot?.ready && !slot.harness && slot.session === claims.session_id && slot.workspaceBinding === session.binding &&
+      slot.scope === scope({...claims, runtime: slot.result.runtime}), "unauthorized_operation");
+    return request({surface_id: "exedev", sandbox_id: workspace, operation, ...args}, signal);
+  });
   const advertised = [...computeOperations];
+  if (hosts) advertised.push("place_harness");
   if (env.AP_OCI_REPOSITORY) advertised.push("prepare_image");
   if (tunnels) advertised.push("preview_tunnel");
   const path = id => join(dir, `${id}.json`);
@@ -69,12 +78,13 @@ export function provider(api, env, now = Date.now) {
   async function locate(slot, signal) {
     if (!slot?.name) return;
     const vm = (await api.ls(undefined, { signal })).find(v => v.name === slot.name);
-    if (vm) requireValid(vm.tags.includes(tag) && vm.info.comment === slot.marker &&
+    if (vm) requireValid(vm.tags.includes(slot.template ? "ap-harness-template" : tag) && vm.info.comment === slot.marker &&
       (!slot.created || slot.created === vm.info.createdAt), "unauthorized_operation");
     return vm;
   }
   async function retire(id) {
     tunnels?.close(id);
+    await hosts?.close(id);
     const old = slots.get(id);
     const slot = { ...old, id, retired: old?.retired ?? now() + 3660000 };
     save(slot);
@@ -133,7 +143,8 @@ export function provider(api, env, now = Date.now) {
         "unauthorized_operation");
       return existing.result;
     }
-    const plan = placement(p, env, now());
+    const plan = placement(p, now());
+    requireValid(!plan.harness || hosts, "unsupported_operation");
     if (probeImage) plan.image = probeImage;
     if (p.image_id != null) {
       requireValid(!parent && !plan.harness);
@@ -143,6 +154,7 @@ export function provider(api, env, now = Date.now) {
     requireValid([...slots.values()].filter(s => s.name && !s.retired && !s.snapshot).length < capacity, "capacity_exhausted");
     const slot = { id, binding, expires: plan.expires, harness: plan.harness, memory: plan.memory_mib,
       session: p.session_id, repository: p.repository,
+      workspaceBinding: p.workspace_binding,
       identity: identityDigest(p.identity ?? id),
       scope: p.project != null || p.compartment != null ? scope(p) : undefined,
       name: `ap-${randomBytes(9).toString("hex")}`, marker: parent?.marker ?? randomBytes(16).toString("hex") };
@@ -152,20 +164,28 @@ export function provider(api, env, now = Date.now) {
       if (parent?.scratch) Object.assign(plan, { source: parent.scratch, scratch: true });
       else if (!plan.harness && (!parent || (p.ref != null && !p.resume_from))) Object.assign(plan, await source(p, env, signal));
       const inventory = await api.ls(undefined, { signal });
+      const session = plan.harness && await hosts.prepare(p, inventory, signal);
+      if (session) {
+        parent = {vm: session.vm};
+        slot.marker = session.vm.info.comment;
+        slot.template = true;
+        save(slot);
+      }
       const paused = new Set([...slots.values()].filter(s => s.snapshot && !s.retired).map(s => s.name));
       requireValid(inventory.filter(v => v.tags.includes(tag) && !paused.has(v.name)).length < capacity, "capacity_exhausted");
       const memory = Math.max(2048, Math.ceil(plan.memory_mib / 512) * 512);
       const opts = { name: slot.name, standalone: true, cpu: plan.cpus, memory: `${memory}M`,
-        egress: plan.harness ? "all" : "integrations", waitUntil: "created", signal };
+        egress: "integrations", waitUntil: "created", signal };
       slot.provisioning = true;
       const vm = parent?.vm ? await parent.vm.cp({ ...opts, "copy-tags": true }) :
         await api.new({ ...opts, tag, comment: slot.marker, "no-email": true, image: plan.image });
       requireValid(vm.name === slot.name && vm.info.createdAt);
       slot.created = vm.info.createdAt;
       save(slot);
-      await initialize(vm, plan, signal);
+      if (session) await hosts.launch(vm, session, signal);
+      else await initialize(vm, plan, signal);
       signal.throwIfAborted();
-      slot.result = plan.harness ? { harness_id: id, status: "starting" } :
+      slot.result = plan.harness ? { harness_id: id, status: "running" } :
         { sandbox_id: id, state: "running", runtime: p.runtime ?? "exedev",
           resources: { cpus: plan.cpus, memory_mib: plan.memory_mib },
           ...(plan.commit ? { commit: plan.commit } : {}) };
@@ -350,6 +370,7 @@ export function provider(api, env, now = Date.now) {
     });
   }
   async function sweep() {
+    hosts?.sweep();
     const work = [];
     for (const slot of slots.values()) {
       if (slot.snapshot && !slot.retired) {
@@ -358,11 +379,16 @@ export function provider(api, env, now = Date.now) {
         continue;
       }
       if (slot.retired && !slot.name && slot.retired > now()) continue;
+      if (slot.template && slot.ready && !hosts?.active.has(slot.id) && !locks.has(slot.id)) {
+        work.push(exclusive(slot.id, () => retire(slot.id)));
+        continue;
+      }
       if (!slot.retired && slot.expires > now() && (slot.ready || locks.has(slot.id))) continue;
       if (slot.expires <= now()) active.get(slot.id)?.abort();
       if (!locks.has(slot.id)) work.push(exclusive(slot.id, () => retire(slot.id)));
     }
     await Promise.all(work);
   }
-  return { request, sweep, advertised };
+  const health = hosts && (async () => hosts.health(await api.ls(undefined, {signal: AbortSignal.timeout(15000)})));
+  return { request, sweep, advertised, health };
 }

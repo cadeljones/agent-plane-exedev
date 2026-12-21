@@ -20,7 +20,11 @@ module SurfaceVerifier
 
     operation_id = request["operation_id"]
     if operation_id.nil?
-      lease = SandboxLease.find_by!(sandbox_id: id, runtime_id: surface.name, compartment: surface.compartment)
+      lease = if request["harness"]
+        HarnessLease.find_by!(harness_id: id, runtime_id: surface.name, compartment: surface.compartment)
+      else
+        SandboxLease.find_by!(sandbox_id: id, runtime_id: surface.name, compartment: surface.compartment)
+      end
       operation_id = lease.operation_id
     end
     return false unless operation_id.is_a?(String) && !operation_id.empty?

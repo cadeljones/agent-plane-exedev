@@ -6,13 +6,12 @@ const helper = readFileSync(new URL("./guest.py", import.meta.url));
 const relay = readFileSync(new URL("./egress.py", import.meta.url));
 const services = readFileSync(new URL("./services.py", import.meta.url));
 const preview = readFileSync(new URL("./preview.py", import.meta.url));
-const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 export function requireValid(ok, code = "invalid_parameters") {
   if (!ok) throw Object.assign(new Error(code), { reason: code });
 }
 
-export function placement(p, env, now) {
+export function placement(p, now) {
   const harness = p.operation === "place_harness";
   const { cpus = 1, memory_mib = 512 } = p.resources ?? {};
   const expires = p.expires_at ?? (harness ? null : Math.floor(now / 1000) + 600);
@@ -20,6 +19,8 @@ export function placement(p, env, now) {
     expires * 1000 <= now + 3600000);
   requireValid(Number.isInteger(cpus) && cpus >= 1 && cpus <= 4 &&
     Number.isInteger(memory_mib) && memory_mib >= 512 && memory_mib <= 8192);
+  requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
+  requireValid(!p.network, "unsupported_operation");
   const git = {};
   if (p.git_identity) {
     for (const role of ["author", "committer"]) {
@@ -31,32 +32,7 @@ export function placement(p, env, now) {
       }
     }
   }
-  const plan = { harness, cpus, memory_mib, git, expires: expires * 1000 };
-  if (!harness) {
-    requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
-    requireValid(!p.network, "unsupported_operation");
-    return plan;
-  }
-  const b = p.guest_bootstrap;
-  requireValid(typeof p.harness === "string" && identifier.test(p.harness) &&
-    typeof p.interface === "string" && identifier.test(p.interface) &&
-    typeof b?.guest_auth === "string" && /^[\w-]{43}$/.test(b.guest_auth));
-  const argv = ["ap-harness-guest", "remote", p.harness, p.interface, String(expires)];
-  requireValid(JSON.stringify(b.command) === JSON.stringify(argv));
-  const origin = env.AP_CONTROL_ORIGIN;
-  requireValid(origin?.startsWith("https://") && new URL(origin).origin === origin &&
-    b.control_url === `${origin}/v1/harnesses/${p.harness_id}/guest`, "unauthorized_operation");
-  const image = JSON.parse(env.AP_GUEST_IMAGES || "{}")[p.harness];
-  requireValid(typeof image === "string" && /@sha256:[a-f0-9]{64}$/.test(image),
-    "unsupported_operation");
-  const variables = { AP_CONTROL_URL: b.control_url, AP_GUEST_TOKEN: b.guest_auth };
-  for (const name of ["model_upstream", "mcp_upstream"]) {
-    if (!b[name]) continue;
-    const key = `AP_${name.toUpperCase()}`;
-    requireValid(b[name] === env[key] && /^[\w.-]+:\d{1,5}$/.test(b[name]), "unauthorized_operation");
-    variables[key] = b[name];
-  }
-  return { ...plan, image, argv, variables };
+  return { harness, cpus, memory_mib, git, expires: expires * 1000 };
 }
 
 async function ssh(vm, command, signal) {
@@ -108,19 +84,6 @@ git archive --format=tar.gz "$(git write-tree)"`;
 export async function initialize(vm, plan, signal) {
   await vm.waitUntilReady({ signal, waitUntil: "ssh", timeoutMs: 60000 });
   const options = { signal, mode: 0o600 };
-  if (plan.harness) {
-    const data = Object.entries(plan.variables).map(([k, v]) => `${k}=${v}\n`).join("");
-    await vm.writeFile("ap-guest.env", data, options);
-    await ssh(vm, `set -eu
-test -x /usr/local/bin/ap-harness-guest
-sudo -n install -m 600 ap-guest.env /run/ap-guest.env
-rm ap-guest.env
-sudo -n systemd-run --unit=ap-guest --property=EnvironmentFile=/run/ap-guest.env \
-  --property=MemoryMax=${plan.memory_mib}M --property=MemorySwapMax=0 \
-  --property=User=exedev --property=RuntimeMaxSec=${Math.ceil((plan.expires - Date.now()) / 1000)} \
-  /usr/local/bin/${plan.argv[0]} ${plan.argv.slice(1).map(quote).join(" ")}`, signal);
-    return;
-  }
   await vm.writeFile("ap-helper.py", helper, options);
   await vm.writeFile("ap-git.json", JSON.stringify(plan.git), options);
   if (plan.source) await vm.writeFile("source.tar.gz", plan.source, options);
