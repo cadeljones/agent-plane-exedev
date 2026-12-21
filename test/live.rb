@@ -1,4 +1,8 @@
 # Run only in a disposable Agent Plane provisioner test container.
+# Mount the test checkout at /opt/native and the service directory at
+# /run/ap-native. Stage acme/demo.tar.gz, migrate a fresh test DB, then use:
+# AP_EXE_LIVE=1 RAILS_ENV=test bundle exec ruby -Itest /opt/native/test/live.rb \
+#   -i '/SandboxMcpService|signed_SandboxesController|live_provider/'
 abort "Paid test requires AP_EXE_LIVE=1 and RAILS_ENV=test" unless ENV["AP_EXE_LIVE"] == "1" && ENV["RAILS_ENV"] == "test"
 require "integration/surface_live_dispatch_and_reconciliation_test"
 
@@ -14,9 +18,6 @@ class SurfaceLiveDispatchAndReconciliationTest
   def live_call(operation, id, **options)
     @adapter ||= ComputeSurfaceAdapter.new(ComputeSurface.from_h(exedev_surface_descriptor))
     @adapter.invoke!(operation: operation, params: {"sandbox_id" => id}.merge(options.stringify_keys))
-  rescue ComputeSurfaceContract::StructuredError => e
-    warn "#{operation}: #{e.reason_code}"
-    raise
   end
 
   test "live provider reclaims a VM at expiry without a provisioner request" do
