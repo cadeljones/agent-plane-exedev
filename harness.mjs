@@ -8,8 +8,7 @@ import { hostGuest } from "./guest-host.mjs";
 import { requireValid } from "./machines.mjs";
 
 const check = ok => requireValid(ok, "unauthorized_operation");
-const modes = { pi: ["rpc", "tui"], claude: ["stream-json", "tui"], codex: ["rpc", "stream-json", "tui"],
-  agy: ["rpc", "stream-json", "tui"] };
+const modes = { pi: ["rpc", "tui"], claude: ["stream-json", "tui"], codex: ["rpc", "stream-json", "tui"] };
 
 function call(socketPath, url, body, signal) {
   return new Promise((resolve, reject) => {
@@ -99,7 +98,7 @@ export function harnesses(env, operation) {
   const socket = env.AP_HOST_SOCKET;
   const template = JSON.parse(readFileSync(env.AP_HOST_TEMPLATE, "utf8"));
   check(/^ap-guest-[a-f0-9]+$/.test(template.name) && template.created && template.marker &&
-    ["pi","claude","codex"].every(name => /^sha256:[a-f0-9]{64}$/.test(template.images[name])));
+    Object.keys(modes).every(name => /^sha256:[a-f0-9]{64}$/.test(template.images[name])));
   const origin = new URL(env.AP_CONTROL_ORIGIN);
   check(socket.startsWith("/") && origin.origin === env.AP_CONTROL_ORIGIN &&
     (origin.protocol === "https:" || (origin.protocol === "http:" && origin.hostname === "127.0.0.1")));
@@ -130,11 +129,12 @@ export function harnesses(env, operation) {
     const {harness, interface: mode, session_id: id, model_id, project, compartment, sub, exp} = claims;
     const auth = p.guest_bootstrap?.guest_auth;
     const url = `${origin.origin}/v1/harnesses/${sub}/guest`;
+    requireValid(Object.hasOwn(modes, harness) && modes[harness].includes(mode), "unsupported_operation");
     check(p.harness_id === sub && p.session_id === id && p.expires_at === exp && p.harness === harness &&
       p.interface === mode && p.model_id === model_id && p.project === project && p.compartment === compartment &&
       p.sandbox_id === (claims.sandbox_id ?? undefined) && p.resources?.cpus === 1 && p.resources.memory_mib === 1536 &&
       claims.cpus === 1 && claims.memory_mib === 1536 && (!p.operation_id || claims.jti === p.operation_id) &&
-      modes[harness]?.includes(mode) && /^[\w-]{43}$/.test(auth) && p.guest_bootstrap.control_url === url);
+      /^[\w-]{43}$/.test(auth) && p.guest_bootstrap.control_url === url);
     const vm = inventory.find(v => v.name === template.name && v.tags.includes("ap-harness-template") &&
       v.info.createdAt === template.created && v.info.comment === template.marker && v.info.status === "paused");
     const image = template.images[harness];

@@ -1,7 +1,8 @@
 // Run as the trusted harness runtime, separate from the compute provider.
 // Only this process needs the harness host key and gateway sockets.
 import { createDecipheriv, createHash, createHmac, createPublicKey, randomBytes, verify } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -36,8 +37,15 @@ export function runtime(env) {
   check(key.asymmetricKeyType === "ed25519" && hostKey.length === 32 && env.AP_MODEL_SOCKET?.startsWith("/"));
   async function handle(req, res) {
     if (req.method === "GET" && req.url === "/health") {
-      for (const socket of [env.AP_MODEL_SOCKET, env.AP_DISPATCHER_SOCKET, env.AP_MCP_SOCKET])
-        if (socket) check(statSync(socket).isSocket());
+      const sockets = [env.AP_MODEL_SOCKET, env.AP_DISPATCHER_SOCKET, env.AP_MCP_SOCKET].filter(Boolean);
+      await Promise.all(sockets.map(path => new Promise((resolve, reject) => {
+        check(path.startsWith("/"));
+        const client = createConnection({path, signal: AbortSignal.timeout(1500)});
+        client.once("error", reject).once("connect", () => {
+          client.destroy();
+          resolve();
+        });
+      })));
       res.writeHead(204).end();
       return;
     }
@@ -96,7 +104,7 @@ export function runtime(env) {
     if (req.url === "/model") {
       const route = path.slice(4);
       const allowed = {pi: ["messages", "chat/completions"], claude: ["messages"],
-        codex: ["responses"], agy: ["chat/completions"]};
+        codex: ["responses"]};
       check(path.startsWith("/v1/") && allowed[grant.harness]?.includes(route));
       const model = JSON.parse(body).model || grant.model_id;
       check(typeof model === "string" && /^[!-~]{1,200}$/.test(model));
