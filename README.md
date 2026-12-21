@@ -79,7 +79,7 @@ From an authenticated **client** terminal, send a fresh dedicated token over
 SSH (the installer checks inventory access and refuses to overwrite a file):
 
 ```sh
-ssh exe.dev ssh-key generate-api-key --label=ap-exedev-test --tag=agent-plane-worker --cmds=new,ls,ssh,rm --exp=24h | ssh agent-plane.exe.xyz 'cd ~/agent-plane-exedev && bin/node install-token.mjs'
+ssh exe.dev ssh-key generate-api-key --json --label=ap-exedev-test --tag=agent-plane-worker --cmds=new,ls,ssh,rm --exp=24h | ssh agent-plane.exe.xyz 'cd ~/agent-plane-exedev && bin/node install-token.mjs'
 ```
 
 Then on the controller:

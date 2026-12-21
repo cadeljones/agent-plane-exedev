@@ -7,13 +7,29 @@ import { mkdirSync, writeFileSync } from "node:fs";
 process.umask(0o077);
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
-const token = input.trim();
-if (!/^exe1\.[^\s]{1,8192}$/.test(token))
-  throw Error("Expected a single exe.dev API token via stdin.");
+function fail(message) {
+  console.error(message);
+  process.exit(1);
+}
+const raw = input.trim();
+if (!raw) fail("No input received. Check the first SSH command.");
+let token = raw;
+if (raw.startsWith("{")) {
+  let response;
+  try {
+    response = JSON.parse(raw);
+  } catch {
+    fail("Invalid JSON from SSH. Use generate-api-key --json.");
+  }
+  if (response.error) fail("exe.dev rejected the key request. Check the generation command.");
+  token = response.token;
+}
+if (typeof token !== "string" || !/^[\x21-\x7e]{1,8192}$/.test(token))
+  fail("Expected a token or the JSON response from generate-api-key --json.");
 try {
   await exedev({ token }).ls(undefined, { signal: AbortSignal.timeout(10000) });
 } catch {
-  throw Error("Could not verify inventory access. No credential saved.");
+  fail("Could not verify inventory access. No credential saved.");
 }
 const dir = join(homedir(), ".config/ap-exedev");
 mkdirSync(dir, { recursive: true, mode: 0o700 });
