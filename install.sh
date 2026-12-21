@@ -20,6 +20,12 @@ if [[ ! -s ~/.config/ap-exedev/exe.token ]]; then
 fi
 unit=exedev-native.service
 install -d -m700 ~/.config/systemd/user
+if [[ -s ~/.config/ap-exedev/runtime.env ]]; then
+  sed "s|^ExecStart=.*|ExecStart=$node runtime-host.mjs|" exedev-runtime.service > "$HOME/.config/systemd/user/exedev-runtime.service"
+  systemctl --user daemon-reload
+  systemctl --user enable exedev-runtime.service
+  systemctl --user restart exedev-runtime.service
+fi
 sed "s|^ExecStart=.*|ExecStart=$node server.mjs|" exedev-provider.service > "$HOME/.config/systemd/user/$unit"
 systemctl --user daemon-reload
 systemctl --user enable "$unit"
