@@ -29,6 +29,11 @@ await denied(fresh, { operation: "terminate" });
 await denied(fresh, { sandbox_id: "other" });
 await denied(fresh, { operation_id: "other" });
 await denied(fresh, { compartment: "other" });
+backend.credentials = credentials({ ...process.env, AP_REQUIRE_SEALED: "all",
+  AP_BROKER_VERIFY_SOCKET: `${process.env.STATE_DIRECTORY}/unavailable.sock` });
+await denied(fresh);
+await denied(undefined, { operation: "state" });
+backend.credentials = credentials(process.env);
 assert.equal(calls, 0);
 assert.equal((await call(fresh)).result?.state, "running");
 backend.credentials = credentials(process.env);
