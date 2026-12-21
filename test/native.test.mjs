@@ -16,7 +16,9 @@ function fixture(t) {
     async new(opts) {
       assert.equal(opts.memory, "2048M");
       const vm = { name: opts.name, tags: [opts.tag], files: {}, commands: [],
-        info: { comment: opts.comment, createdAt: "today", status: "running" },
+        info: { comment: opts.comment, createdAt: "today", status: "running", egressPolicy: opts.egress },
+        async pause() { this.info.status = "paused"; },
+        async cp(copy) { return api.new({ ...copy, tag: opts.tag, comment: opts.comment }); },
         async waitUntilReady() {},
         async writeFile(path, value) { this.files[path] = value; },
         async ssh(command) {
@@ -38,7 +40,7 @@ function fixture(t) {
       command: ["ap-harness-guest", "remote", "pi", "rpc", String(expires_at)],
       control_url: "https://controller.example/v1/harnesses/host/guest", guest_auth: "x".repeat(43)
     } };
-  return { machines, start, sandbox, harness, dir, expire: () => { now += 101000; } };
+  return { machines, start, sandbox, harness, dir, expire: (ms = 101000) => { now += ms; } };
 }
 
 test("separate harness and sandbox, pinned guest startup and restart cleanup", async t => {
@@ -57,6 +59,41 @@ test("separate harness and sandbox, pinned guest startup and restart cleanup", a
   await assert.rejects(start().request(harness), /unauthorized/);
   expire();
   await restarted.sweep();
+  assert.equal(machines.size, 0);
+});
+
+test("a sealed disk survives build teardown and expiry but cannot be used outside its scope", async t => {
+  const { start, machines, sandbox, expire } = fixture(t);
+  const scope = { project: "demo", compartment: "team" };
+  const create = { ...sandbox, ...scope };
+  const service = start();
+  await service.request(create);
+  const seal = { ...create, operation: "snapshot" };
+  const { snapshot_id } = await service.request(seal);
+  assert.deepEqual(await start().request(seal), { snapshot_id });
+  await service.request({ ...create, operation: "terminate" });
+  expire();
+  const fresh = start();
+  await fresh.sweep();
+  assert.equal(machines.size, 1);
+  const clone = { ...create, sandbox_id: "new", snapshot_id, expires_at: sandbox.expires_at + 200 };
+  for (const override of [{ compartment: "other" }, { project: "other" }, { runtime: "cloud" }])
+    await assert.rejects(fresh.request({ ...clone, ...override }), /unauthorized/);
+  await assert.rejects(fresh.request({ ...create, operation: "wake" }), /unauthorized/);
+  await Promise.all([fresh.request(clone), fresh.request({ ...clone, sandbox_id: "snap-second" })]);
+  assert.equal(machines.size, 3);
+  await fresh.request({ operation: "terminate", snapshot_id, surface_id: "exedev" });
+  assert.equal(machines.size, 2);
+});
+
+test("an interrupted publication cannot strand a candidate after restart", async t => {
+  const { start, machines, sandbox, expire } = fixture(t);
+  const service = start();
+  const create = { ...sandbox, project: "demo", compartment: "team" };
+  await service.request(create);
+  await service.request({ ...create, operation: "snapshot" });
+  expire(3601000);
+  await start().sweep();
   assert.equal(machines.size, 0);
 });
 

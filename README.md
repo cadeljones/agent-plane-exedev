@@ -21,9 +21,8 @@ Mount `$XDG_RUNTIME_DIR/ap-native` read-only at `/run/ap-native` inside
 the provisioner, matching the provider UID (directory 0700, socket 0600).
 The socket grants compute access. Register `surface.json` with the provisioner's
 authenticated `POST /v1/surfaces`. The provisioner does not need Node.
-Use provider-local authentication: leave broker surface credentials unset.
-Requests with `sealed_operation_credential` are rejected, never silently
-substituted with the service credential. No broker master key is required.
+By default leave broker surface credentials unset. The provider rejects
+sealed requests unless the optional verifier below is configured.
 
 Run the CLI checks where Node and `/run/ap-native/provider.sock` are available.
 The first needs a running service; the second creates a billable VM.
@@ -34,11 +33,11 @@ ap surface verify "$PWD/plugin" --surface-id exedev --live --json
 ```
 
 Sandbox operations: create, state, exec_bounded, read_file, write_file,
-terminate, suspend and wake. Suspension preserves the disk until lease expiry.
+terminate, suspend, wake and snapshot. Suspension preserves the disk until lease expiry.
 Wake requires the original identity. Stage trusted archives without a leading directory under
 `$STATE_DIRECTORY/sources/OWNER/REPO.tar.gz`. The guest requires Python 3,
 sudo, iproute2, runuser and tar. Workload commands run without external
-network access. Unsupported: snapshots, public networking, harness placement and previews.
+network access. Unsupported: public networking, harness placement and previews.
 
 The minimum VM is 2 GiB. Smaller requests use a workload cgroup limit.
 An empty MCP resource request defaults to 1 CPU and 512 MiB. VM billing
@@ -46,3 +45,53 @@ follows physical allocation. When `expires_at` is absent the service uses
 a ten-minute TTL. At `4f27fb7` signed sandbox creation omits `repository`
 and `expires_at`, and signed one-shot commands have an eight-second / 64 KiB
 budget. Use MCP or direct plugin calls when the additional fields are needed.
+
+## Project snapshots
+
+Supply the same nonempty `project`, `compartment` and matching `runtime` on
+build `create`, `snapshot` and clone `create`. Use only clean builds: the
+entire VM disk is retained, including files left behind by setup scripts.
+Sealing pauses the build VM and revokes workload access via its sandbox ID.
+Publish the returned `snapshot_id`, then terminate the build ID to acknowledge
+publication. Unacknowledged candidates expire after one hour unless cloned.
+If the acknowledgement fails, retry it before that deadline.
+
+To restore, create a new sandbox with `snapshot_id` and the original scope.
+It receives an independent disk instead of a fresh repository archive.
+Terminate the **snapshot ID** to reclaim storage. Published disks can incur
+charges until retired. `AP_MAX_SNAPSHOTS` defaults to two per provider,
+separate from `AP_MAX_WORKERS`. Leave room for replacement builds.
+
+Agent Plane `f20bf04` does not forward scope on signed creates. Use the
+scoped provisioner changes for signed snapshot builds and restores. On stock
+deployments omit `snapshot` from the registered operations until supported.
+
+## Optional broker authorization
+
+This mode uses a sealed credential as approval for a request. The provider
+still uses its own exe.dev token for SDK calls. Enroll `exedev` (name and
+provider) with a separate random authorization secret in the broker. Run
+the verifier inside the trusted broker environment, with its database and
+encryption key, from `apps/broker`:
+
+```sh
+AP_BROKER_VERIFY_SOCKET=/run/private/verify.sock bin/rails runner /path/to/broker/verify.rb
+```
+
+Use a private runtime directory and supervise the process. Expose only that
+0600 socket to the provider under a matching UID. Set `AP_BROKER_VERIFY_SOCKET`
+to its absolute provider-side path in `~/.config/ap-exedev/native.env` and
+restart the service. Never copy the broker key to the provider.
+
+`AP_REQUIRE_SEALED=create` (default with verifier) requires grants on create,
+including clones. Other calls trust the private provisioner socket; any
+supplied grant must verify. Use `all` only for clients issuing a fresh grant
+per operation. Grants are single-use per provider state directory; retries
+need a new grant. The verifier checks the active enrollment, credential
+digest, deadline, operation, sandbox and operation ID. The envelope does
+not authenticate arbitrary request parameters; restrict socket access.
+
+Stock `f20bf04` reuses create grants on child calls. Signed workflows need
+the provisioner change that passes the signed operation ID and stops this
+reuse. The CLI live verifier sends no real grants; use an isolated default
+mode provider for that check.
