@@ -3,6 +3,7 @@ import { chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { exedev } from "@exedev/sdk";
 import { provider, computeOperations } from "./provider.mjs";
+import { credentials } from "./credentials.mjs";
 
 function failure(id, reason_code, code = -32000) {
   const message = "exe.dev operation failed";
@@ -21,10 +22,13 @@ export async function dispatch(backend, request, signal) {
   if (!method.startsWith("surface.") || !computeOperations.includes(op))
     return failure(id, "unsupported_operation", -32601);
   if (params?.operation !== op || params.surface_id !== "exedev" ||
-      "harness_id" in params || "runtime_control" in params || "sealed_operation_credential" in params)
+      "harness_id" in params || "runtime_control" in params ||
+      ("sealed_operation_credential" in params && !backend.credentials))
     return failure(id, "unauthorized_operation");
   try {
-    return { jsonrpc, id, result: await backend.request(params, signal) };
+    await backend.credentials?.authorize(params);
+    const { sealed_operation_credential, ...input } = params;
+    return { jsonrpc, id, result: await backend.request(input, signal) };
   } catch (err) {
     return failure(id, err.reason ?? "surface_unreachable");
   }
@@ -62,7 +66,16 @@ if (import.meta.main) {
   const token = readFileSync(join(env.CREDENTIALS_DIRECTORY, "exe-token"), "utf8").trim();
   if (!token) throw Error("Missing controller credential");
   const backend = provider(exedev({ token }), env);
-  const sweep = () => backend.sweep().catch(() => console.error("Worker reconciliation pending"));
+  if (env.AP_REQUIRE_SEALED && !env.AP_BROKER_VERIFY_SOCKET) throw Error("Missing broker verifier");
+  backend.credentials = credentials(env);
+  const sweep = async () => {
+    try {
+      await backend.sweep();
+      backend.credentials?.sweep();
+    } catch {
+      console.error("Worker reconciliation pending");
+    }
+  };
   await sweep();
   setInterval(sweep, 5000).unref();
   listen(backend, join(env.RUNTIME_DIRECTORY, "provider.sock"));
