@@ -1,4 +1,4 @@
-# Native exe.dev compute surface (development)
+# Native exe.dev compute surface
 
 Tested with Agent Plane `ad88255`. The provisioner sends v1 JSON-RPC directly
 to a private Unix socket. Only the service receives the exe.dev management
@@ -20,8 +20,13 @@ systemctl --user enable --now exedev-native.service
 
 Mount `$XDG_RUNTIME_DIR/ap-native` read-only at `/run/ap-native` inside
 the provisioner, matching the provider UID (directory 0700, socket 0600).
-The socket grants compute access. Register `surface.json` with the provisioner's
+The socket grants compute access. Register the descriptor with the provisioner's
 authenticated `POST /v1/surfaces`. The provisioner does not need Node.
+On stock `ad88255`, generate a descriptor without signed snapshot support:
+
+```sh
+jq '.operations -= ["snapshot"]' surface.json > /tmp/exedev-stock.json
+```
 By default leave broker surface credentials unset. The provider rejects
 sealed requests unless the optional verifier below is configured.
 
@@ -66,6 +71,32 @@ follows physical allocation. When `expires_at` is absent the service uses
 a ten-minute TTL. At `4f27fb7` signed sandbox creation omits `repository`
 and `expires_at`, and signed one-shot commands have an eight-second / 64 KiB
 budget. Use MCP or direct plugin calls when the additional fields are needed.
+
+## Optional OCI base images
+
+Use an operator-approved OCI image index with one Linux/amd64 manifest.
+The index may include other platforms. Mirror the selected manifest and its
+layers to an exe.dev-readable repository **without changing the digest**.
+exe.dev pulls by digest; this plugin does not upload local layers.
+The guest must boot systemd and support the same tools as the default VM.
+
+Set `AP_OCI_REPOSITORY=ghcr.io/boldsoftware/exeuntu` (or your own trusted
+repository) in the service environment, restart, and add `prepare_image` to
+the enrollment operations. Stage the exact index on the provider host:
+
+```sh
+hash=$(sha256sum index.json | cut -d' ' -f1)
+install -Dm600 index.json "$STATE_DIRECTORY/images/$hash/index.json"
+```
+
+Call `prepare_image` with `image_digest: "sha256:<hash>"`. If supplied,
+`oci_layout_path` must match that staged directory. The first call boots and
+removes a billable test VM before returning `ready` and `image_id`. Use the
+returned ID on `create` instead of `snapshot_id`. Readiness is cached by
+repository and manifest digest. Remove the staged index to prevent new uses.
+At `ad88255` this is a direct plugin operation; signed dispatch does not
+select prepared images. With broker verification enabled, preparation also
+requires a sealed grant with a matching sandbox ID and operation ID.
 
 ## Project snapshots
 

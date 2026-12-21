@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provider } from "../provider.mjs";
@@ -32,7 +33,7 @@ function fixture(t) {
     }
   };
   let now = Date.now();
-  const start = () => provider(api, env, () => now);
+  const start = extras => provider(api, { ...env, ...extras }, () => now);
   const expires_at = Math.floor(now / 1000) + 100;
   const base = { surface_id: "exedev", expires_at, resources: { cpus: 1, memory_mib: 1536 } };
   const sandbox = { ...base, sandbox_id: "work", operation: "create", runtime: "exedev" };
@@ -122,6 +123,29 @@ test("wake rotates identities across restarts and fences a failed resume", async
   expire();
   await start().sweep();
   assert.equal(machines.size, 0);
+});
+
+test("OCI preparation is opt-in, pinned to a staged index and survives restart", async t => {
+  const { start, machines, sandbox, dir } = fixture(t);
+  const opts = { AP_OCI_REPOSITORY: "registry.example/base" };
+  const manifest = architecture => ({ mediaType: "application/vnd.oci.image.manifest.v1+json",
+    platform: { os: "linux", architecture }, digest: `sha256:${(architecture === "amd64" ? "a" : "b").repeat(64)}` });
+  const index = JSON.stringify({schemaVersion: 2, manifests: [manifest("arm64"), manifest("amd64")]});
+  const hash = createHash("sha256").update(index).digest("hex");
+  const path = join(dir, "images", hash);
+  mkdirSync(path, {recursive: true});
+  writeFileSync(join(path, "index.json"), index);
+  const prepare = { operation: "prepare_image", surface_id: "exedev", image_digest: `sha256:${hash}` };
+  const create = { ...sandbox, image_id: prepare.image_digest };
+  await assert.rejects(start().request(prepare), /unsupported/);
+  await assert.rejects(start(opts).request(create), /unauthorized/);
+  await assert.rejects(start(opts).request({ ...prepare, oci_layout_path: "/tmp" }), /unauthorized/);
+  assert.equal((await start(opts).request(prepare)).ready, true);
+  assert.equal(machines.size, 0);
+  await start(opts).request(create);
+  assert.equal(machines.size, 1);
+  writeFileSync(join(path, "index.json"), "{}");
+  await assert.rejects(start(opts).request(prepare), /unauthorized/);
 });
 
 test("reject an untrusted callback before provisioning", async t => {

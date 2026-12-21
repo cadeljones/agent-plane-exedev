@@ -23,7 +23,7 @@ export function placement(p, env, now) {
   const plan = { harness, cpus, memory_mib, expires: expires * 1000 };
   if (!harness) {
     requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
-    requireValid(!p.image_id && !p.network, "unsupported_operation");
+    requireValid(!p.network, "unsupported_operation");
     if (p.repository && !p.snapshot_id) {
       requireValid(typeof p.repository === "string" && repository.test(p.repository));
       plan.source = readFileSync(join(env.STATE_DIRECTORY, "sources", `${p.repository}.tar.gz`));
