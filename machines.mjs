@@ -75,6 +75,25 @@ sudo -n test -S /run/ap-services/control
 ${restore ? "sudo -n ip netns exec ap runuser -u nobody -- /usr/local/bin/ap-services restore" : ""}`, signal);
 }
 
+// Build a clean index without changing the parent's index, refs or files.
+// Never interpret workspace git configuration on the provider host.
+export async function scratch(vm, signal) {
+  const script = `set -eu
+cd /workspace/repo
+export HOME=/workspace/home
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+git init --bare -q "$tmp/git"
+export GIT_DIR="$tmp/git" GIT_WORK_TREE="$PWD"
+git add -A -- . ':!.agent-plane-identity' ':!.sandbox-token'
+git archive --format=tar.gz "$(git write-tree)"`;
+  const result = await vm.ssh(`sudo -n systemd-run --quiet --collect --pipe --wait --slice=apwork.slice \
+    -p RuntimeMaxSec=45 /usr/sbin/ip netns exec ap runuser -u nobody -- /bin/sh -ec ${quote(script)}`,
+    { signal, maxOutputBytes: 32 * 1024 * 1024 });
+  requireValid(result.exitCode === 0 && result.stdoutBytes.length, "guest_operation_failed");
+  return result.stdoutBytes;
+}
+
 export async function initialize(vm, plan, signal) {
   await vm.waitUntilReady({ signal, waitUntil: "ssh", timeoutMs: 60000 });
   const options = { signal, mode: 0o600 };
@@ -101,6 +120,11 @@ sudo -n ip -n ap link set lo up
 test -z "$(sudo -n ip -n ap route show)"
 ${plan.source ? "sudo -n ip netns exec ap runuser -u nobody -- tar xzf - -C /workspace/repo < source.tar.gz" : ""}
 ${plan.commit ? "sudo -n ip netns exec ap runuser -u nobody -- git -C /workspace/repo -c core.hooksPath=/dev/null reset --hard --quiet HEAD" : ""}
+${plan.scratch ? `sudo -n ip netns exec ap runuser -u nobody -- sh -ec '
+cd /workspace/repo
+git init -q -b workspace
+git add -A
+git -c user.name=agent-plane -c user.email=sandbox@agent-plane.local commit --allow-empty -qm "Scratch checkout"'` : ""}
 rm -f source.tar.gz`, signal);
   await startSupervisor(vm, plan.expires, plan.memory_mib, signal);
 }

@@ -2,7 +2,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { configureNetwork, initialize, placement, requireValid, run, startSupervisor, suspend, wake } from "./machines.mjs";
+import { configureNetwork, initialize, placement, requireValid, run, scratch, startSupervisor, suspend, wake } from "./machines.mjs";
 import { resolveImage } from "./images.mjs";
 import { source } from "./source.mjs";
 import { previews } from "./preview.mjs";
@@ -141,14 +141,15 @@ export function provider(api, env, now = Date.now) {
     }
     requireValid([...slots.values()].filter(s => s.name && !s.retired && !s.snapshot).length < capacity, "capacity_exhausted");
     const slot = { id, binding, expires: plan.expires, harness: plan.harness, memory: plan.memory_mib,
-      session: p.session_id,
+      session: p.session_id, repository: p.repository,
       identity: identityDigest(p.identity ?? id),
       scope: p.project != null || p.compartment != null ? scope(p) : undefined,
       name: `ap-${randomBytes(9).toString("hex")}`, marker: parent?.marker ?? randomBytes(16).toString("hex") };
     save(slot);
     signal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, plan.expires - now()))]);
     try {
-      if (!plan.harness && (!parent || p.ref != null)) Object.assign(plan, await source(p, env, signal));
+      if (parent?.scratch) Object.assign(plan, { source: parent.scratch, scratch: true });
+      else if (!plan.harness && (!parent || (p.ref != null && !p.resume_from))) Object.assign(plan, await source(p, env, signal));
       const inventory = await api.ls(undefined, { signal });
       const paused = new Set([...slots.values()].filter(s => s.snapshot && !s.retired).map(s => s.name));
       requireValid(inventory.filter(v => v.tags.includes(tag) && !paused.has(v.name)).length < capacity, "capacity_exhausted");
@@ -156,7 +157,7 @@ export function provider(api, env, now = Date.now) {
       const opts = { name: slot.name, standalone: true, cpu: plan.cpus, memory: `${memory}M`,
         egress: plan.harness ? "all" : "integrations", waitUntil: "created", signal };
       slot.provisioning = true;
-      const vm = parent ? await parent.vm.cp({ ...opts, "copy-tags": true }) :
+      const vm = parent?.vm ? await parent.vm.cp({ ...opts, "copy-tags": true }) :
         await api.new({ ...opts, tag, comment: slot.marker, "no-email": true, image: plan.image });
       requireValid(vm.name === slot.name && vm.info.createdAt);
       slot.created = vm.info.createdAt;
@@ -242,6 +243,25 @@ export function provider(api, env, now = Date.now) {
       active.set(id, controller);
       try {
         const cancel = AbortSignal.any([signal, controller.signal]);
+        if (p.operation === "create" && (p.scratch_from != null || p.resume_from != null)) {
+          const from = p.scratch_from ?? p.resume_from;
+          requireValid(!p.snapshot_id && !p.image_id && (!p.scratch_from || (!p.ref && !p.resume_from)) &&
+            typeof from === "string" && from !== id && typeof p.session_id === "string" && p.session_id.length,
+            "unauthorized_operation");
+          if (previous) return await create(id, p, cancel);
+          const parent = slots.get(from);
+          requireValid(parent?.ready && !parent.harness && parent.scope === scope(p) &&
+            parent.session === p.session_id && parent.repository === p.repository, "unauthorized_operation");
+          return await exclusive(from, async () => {
+            requireValid(slots.get(from) === parent && !parent.retired && parent.expires > now() &&
+              !!parent.identity === !!p.scratch_from, "unauthorized_operation");
+            const deadline = AbortSignal.any([cancel, AbortSignal.timeout(Math.max(1, parent.expires - now()))]);
+            const vm = await locate(parent, deadline);
+            requireValid(vm?.info.status === (p.scratch_from ? "running" : "paused"), "unauthorized_operation");
+            const input = p.scratch_from ? {scratch: await scratch(vm, deadline)} : {vm, marker: parent.marker};
+            return create(id, p, deadline, input);
+          });
+        }
         if (p.snapshot_id != null) {
           const parent = findSnapshot(p.snapshot_id);
           requireValid(parent && !parent.retired && parent.id !== id && parent.scope === scope(p), "unauthorized_operation");
