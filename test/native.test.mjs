@@ -40,7 +40,7 @@ function fixture(t) {
       command: ["ap-harness-guest", "remote", "pi", "rpc", String(expires_at)],
       control_url: "https://controller.example/v1/harnesses/host/guest", guest_auth: "x".repeat(43)
     } };
-  return { machines, start, sandbox, harness, dir, expire: () => { now += 101000; } };
+  return { machines, start, sandbox, harness, dir, expire: (ms = 101000) => { now += ms; } };
 }
 
 test("separate harness and sandbox, pinned guest startup and restart cleanup", async t => {
@@ -80,10 +80,21 @@ test("a sealed disk survives build teardown and expiry but cannot be used outsid
   for (const override of [{ compartment: "other" }, { project: "other" }, { runtime: "cloud" }])
     await assert.rejects(fresh.request({ ...clone, ...override }), /unauthorized/);
   await assert.rejects(fresh.request({ ...create, operation: "wake" }), /unauthorized/);
-  await fresh.request(clone);
-  assert.equal(machines.size, 2);
+  await Promise.all([fresh.request(clone), fresh.request({ ...clone, sandbox_id: "snap-second" })]);
+  assert.equal(machines.size, 3);
   await fresh.request({ operation: "terminate", snapshot_id, surface_id: "exedev" });
-  assert.equal(machines.size, 1);
+  assert.equal(machines.size, 2);
+});
+
+test("an interrupted publication cannot strand a candidate after restart", async t => {
+  const { start, machines, sandbox, expire } = fixture(t);
+  const service = start();
+  const create = { ...sandbox, project: "demo", compartment: "team" };
+  await service.request(create);
+  await service.request({ ...create, operation: "snapshot" });
+  expire(3601000);
+  await start().sweep();
+  assert.equal(machines.size, 0);
 });
 
 test("reject an untrusted callback before provisioning", async t => {

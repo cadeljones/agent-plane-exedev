@@ -78,17 +78,21 @@ export function provider(api, env, now = Date.now) {
   async function snapshot(slot, p, signal) {
     requireValid(slot.scope === scope(p) && !slot.harness, "unauthorized_operation");
     if (slot.snapshot) return { snapshot_id: slot.snapshot };
+    requireValid([...slots.values()].filter(s => s.snapshot && !s.retired).length < maxSnapshots,
+      "capacity_exhausted");
     const vm = await locate(slot, signal);
     requireValid(vm?.info.status === "running", "sandbox_stopped");
     await seal(vm, signal);
     requireValid((await locate(slot, signal))?.info.status === "paused", "snapshot_pending");
+    signal.throwIfAborted();
+    // A different build may have finished sealing while this VM paused.
     requireValid([...slots.values()].filter(s => s.snapshot && !s.retired).length < maxSnapshots,
       "capacity_exhausted");
     // Promote the paused disk in one journal update. The build ID loses all
     // access immediately; only snapshot retirement can now delete this disk.
     const snapshot = `snap-${randomBytes(16).toString("hex")}`;
     save({ id: slot.id, scope: slot.scope, name: slot.name, marker: slot.marker,
-      created: slot.created, snapshot });
+      created: slot.created, snapshot, pendingUntil: now() + 3600000 });
     return { snapshot_id: snapshot };
   }
   function findSnapshot(key) {
@@ -140,7 +144,7 @@ export function provider(api, env, now = Date.now) {
     requireValid(p.surface_id === "exedev" && operations.has(p.operation));
     const id = p.harness_id ?? p.sandbox_id ?? p.snapshot_id;
     requireValid(typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id));
-    if (id.startsWith("snap-")) {
+    if (/^snap-[0-9a-f]{32}$/.test(id)) {
       requireValid(["state", "terminate"].includes(p.operation) &&
         (!p.snapshot_id || p.snapshot_id === id), "unauthorized_operation");
       const parent = findSnapshot(id);
@@ -171,7 +175,11 @@ export function provider(api, env, now = Date.now) {
     return exclusive(id, async () => {
       const previous = slots.get(id);
       if (previous?.snapshot && !previous.retired) {
-        if (p.operation === "terminate") return { sandbox_id: id, state: "missing" };
+        if (p.operation === "terminate") {
+          // SurfaceSnapshotService publishes before releasing the build.
+          if (previous.pendingUntil) save({ ...previous, pendingUntil: null });
+          return { sandbox_id: id, state: "missing" };
+        }
         requireValid(p.operation === "snapshot", "unauthorized_operation");
         return snapshot(previous, p, signal);
       }
@@ -185,10 +193,13 @@ export function provider(api, env, now = Date.now) {
           const parent = findSnapshot(p.snapshot_id);
           requireValid(parent && !parent.retired && parent.id !== id && parent.scope === scope(p), "unauthorized_operation");
           return await exclusive(parent.id, async () => {
-            requireValid(slots.get(parent.id) === parent, "snapshot_missing");
+            const current = slots.get(parent.id);
+            requireValid(current?.snapshot === p.snapshot_id && !current.retired, "snapshot_missing");
             const vm = await locate(parent, cancel);
             requireValid(vm?.info.status === "paused" && vm.info.egressPolicy === "integrations", "snapshot_missing");
-            return create(id, p, cancel, { vm, marker: parent.marker });
+            const result = await create(id, p, cancel, { vm, marker: parent.marker });
+            if (current.pendingUntil) save({ ...current, pendingUntil: null });
+            return result;
           });
         }
         if (["create", "place_harness"].includes(p.operation)) return await create(id, p, cancel);
@@ -222,7 +233,11 @@ export function provider(api, env, now = Date.now) {
   async function sweep() {
     const work = [];
     for (const slot of slots.values()) {
-      if (slot.snapshot && !slot.retired) continue;
+      if (slot.snapshot && !slot.retired) {
+        if (slot.pendingUntil && slot.pendingUntil <= now() && !locks.has(slot.id))
+          work.push(exclusive(slot.id, () => retire(slot.id)));
+        continue;
+      }
       if (slot.retired && !slot.name && slot.retired > now()) continue;
       if (!slot.retired && slot.expires > now() && (slot.ready || locks.has(slot.id))) continue;
       if (slot.expires <= now()) active.get(slot.id)?.abort();
