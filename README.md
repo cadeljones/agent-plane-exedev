@@ -2,8 +2,8 @@
 
 External JSON-RPC compute plugin plus a trusted `driver` for signed execution.
 Stock `speedshop/agent-plane` at `aaa4052` supports explicit plugin operations.
-For hosted sessions use the matching `work/portable-harness` runtime and
-guest overlay (external driver proposal: speedshop/agent-plane#387).
+For hosted sessions use the matching external driver runtime
+(speedshop/agent-plane#387) and the pinned `agent-plane-remote-bridge`.
 This is a single-operator Linux deployment. Each hosted harness gets a
 standalone VM. The first workspace tool starts a second VM on demand.
 
@@ -137,9 +137,12 @@ Never put a real exe.dev token in a surface descriptor or the repo.
 
 ### Portable guest installation (experimental)
 
-Build the overlay with `harnesses/portable/package.sh /path/to/bundle.tgz`
-from the matching Agent Plane checkout. Install `bridge.mjs` and `worker.py`
-from that directory in `portable/` alongside `driver.mjs`. With the fleet
+Run `npm ci --ignore-scripts` here, then build the overlay with
+`node_modules/.bin/ap-guest-bundle /path/to/agent-plane /path/to/bundle.tgz`.
+The bridge is a versioned npm archive under `vendor/` with integrity checked
+by the lockfile. To upgrade, run `npm pack` in the independent bridge repo
+after bumping its version, copy the new archive here and install it with
+`npm install --ignore-scripts ./vendor/NEW_ARCHIVE.tgz`. With the fleet
 idle, run `bin/node build-seed.mjs build STATE /path/to/bundle.tgz`, where
 STATE is the absolute provider state directory. The build creates a paid VM
 with package download access. It must finish and seal the base with restricted

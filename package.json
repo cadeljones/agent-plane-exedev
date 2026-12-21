@@ -1,9 +1,14 @@
 {
   "name": "agent-plane-exedev",
   "private": true,
-  "engines": {"node": ">=24.12"},
-  "scripts": {"test": "node --test test/*.test.mjs"},
+  "engines": {
+    "node": ">=24.12"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "dependencies": {
-    "@exedev/sdk": "0.7.0"
+    "@exedev/sdk": "0.7.0",
+    "agent-plane-remote-bridge": "file:vendor/agent-plane-remote-bridge-0.1.0.tgz"
   }
 }

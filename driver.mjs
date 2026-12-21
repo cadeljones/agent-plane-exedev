@@ -361,7 +361,7 @@ async function sandbox(p) {
 
 try {
   if (op === "harness") {
-    const { host } = await import("./portable/bridge.mjs");
+    const { host } = await import("agent-plane-remote-bridge");
     // ap-runtime journals this placement before spawning us. Its finalizer
     // owns deletion (including on startup failure); don't spend the guest's
     // cooperative shutdown window waiting for an additional VM deletion.
