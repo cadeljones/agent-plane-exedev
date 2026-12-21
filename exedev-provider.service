@@ -1,0 +1,19 @@
+[Unit]
+Description=Agent Plane exe.dev sandbox provider (one test VM)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/agent-plane-exedev
+ExecStart=%h/agent-plane-exedev/bin/node server.mjs
+RuntimeDirectory=ap-exedev
+RuntimeDirectoryMode=0700
+StateDirectory=ap-exedev
+StateDirectoryMode=0700
+LoadCredential=exe-token:%h/.config/ap-exedev/exe.token
+UMask=0077
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
