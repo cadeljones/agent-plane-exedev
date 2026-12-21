@@ -107,10 +107,13 @@ export function runtime(env) {
       target = `/v1/harnesses/${grant.sub}/${route}`;
       socketPath = env.AP_MODEL_SOCKET;
     } else {
-      check(req.url === "/mcp" && /^\/mcp\/[A-Za-z0-9][\w.-]{0,127}$/.test(path));
-      authorization = identity.mcp_tokens?.[path.slice(5)];
+      const names = Object.keys(identity.mcp_tokens ?? {});
+      if (req.url === "/mcp" && path === "/mcp" && names.length === 1) {
+        target = `/mcp/${names[0]}`;
+      } else target = path;
+      check(req.url === "/mcp" && /^\/mcp\/[A-Za-z0-9][\w.-]{0,127}$/.test(target));
+      authorization = identity.mcp_tokens?.[target.slice(5)];
       check(typeof authorization === "string" && authorization.startsWith("ap_mcp_"));
-      target = path;
       socketPath = env.AP_MCP_SOCKET;
       headers.accept = "application/json, text/event-stream";
       if (session) headers["mcp-session-id"] = session;

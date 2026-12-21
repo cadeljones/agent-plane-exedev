@@ -48,8 +48,10 @@ export function provider(api, env, now = Date.now) {
   const hosts = harnesses(env, (session, operation, args, signal) => {
     const {workspace, claims} = session;
     const slot = slots.get(workspace);
-    requireValid(slot?.ready && !slot.harness && slot.session === claims.session_id && slot.workspaceBinding === session.binding &&
+    requireValid(slot?.ready && !slot.harness && slot.session === claims.session_id &&
+      /^[0-9a-f]{64}$/.test(session.binding) && slot.workspaceBinding === session.binding &&
       slot.scope === scope({...claims, runtime: slot.result.runtime}), "unauthorized_operation");
+    if (!operation) return !!slot.identity && !slot.retired && slot.expires > now();
     return request({surface_id: "exedev", sandbox_id: workspace, operation, ...args}, signal);
   });
   const advertised = [...computeOperations];

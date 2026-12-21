@@ -62,11 +62,13 @@ test("signed runtime restricts routes and returns proofs rather than credentials
   assert.deepEqual(await post("/model",{path:"/v1/responses"}),[403,""]);
   assert.deepEqual(await post("/mcp",{path:"/mcp/other"}),[403,""]);
   assert.deepEqual(await post("/mcp",{path:"/mcp/docs"}),[200,"ok"]);
+  assert.deepEqual(await post("/mcp",{path:"/mcp"}),[200,"ok"]);
   assert.deepEqual(await post("/model",{path:"/v1/chat/completions"}),[200,"ok"]);
-  assert.equal(calls.length,2);
+  assert.equal(calls.length,3);
   assert.deepEqual(calls[0],["/mcp/docs","Bearer ap_mcp_private"]);
-  const [,issued,nonce,proof] = calls[1][1].split(".");
-  assert.equal(calls[1][0],`/v1/harnesses/${sub}/chat/completions`);
+  assert.deepEqual(calls[1],calls[0]);
+  const [,issued,nonce,proof] = calls[2][1].split(".");
+  assert.equal(calls[2][0],`/v1/harnesses/${sub}/chat/completions`);
   assert.equal(proof,createHmac("sha256",model_token)
     .update(`ap-model-request-v1\n${sub}\nchat/completions\nfixture\n${issued}\n${nonce}`).digest("hex"));
 });
