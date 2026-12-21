@@ -1,0 +1,16 @@
+{
+  "id": "exedev",
+  "kind": "plugin",
+  "tier": "elastic",
+  "os": "linux",
+  "arch": "amd64",
+  "runtimes": ["exedev", "cloud"],
+  "operations": [
+    "create", "terminate", "state", "exec_bounded",
+    "read_file", "write_file", "suspend", "wake"
+  ],
+  "plugin": {
+    "protocol": "jsonrpc-2.0",
+    "socket": "/run/ap-native/provider.sock"
+  }
+}
