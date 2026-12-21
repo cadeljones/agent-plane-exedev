@@ -117,13 +117,15 @@ async function sandbox(p) {
             .update(JSON.stringify([p.setup, p.skip_setup]))
             .digest("hex")
         : undefined;
-      const latest = `snapshots/external-${project}`;
       let snapshot_id;
       if (p.build) writeFileSync(`jobs/${id}/snapshot-project`, project);
-      else if (project && existsSync(latest)) {
-        const saved = readFileSync(latest, "utf8");
-        if ((await rpc("state", {}, saved)).state === "stopped")
-          snapshot_id = saved;
+      else if (project && p.snapshot_id) {
+        if (!/^[a-f0-9]{32}$/.test(p.snapshot_id))
+          throw Error("Invalid snapshot reference");
+        const source = `jobs/${p.snapshot_id}/snapshot-project`;
+        if (existsSync(source) && readFileSync(source, "utf8") === project &&
+            (await rpc("state", {}, p.snapshot_id)).state === "stopped")
+          snapshot_id = p.snapshot_id;
       }
       await rpc("create", {
         identity: id,
@@ -213,17 +215,12 @@ async function sandbox(p) {
         ]);
       return ok;
     }
-    case "snapshot": {
+    case "seal_snapshot": {
       const project = readFileSync(`jobs/${id}/snapshot-project`, "utf8");
-      const latest = `snapshots/external-${project}`;
-      const previous = existsSync(latest) ? readFileSync(latest, "utf8") : null;
       await exec(["sync"]);
       await rpc("snapshot", { project });
-      writeFileSync(latest + "." + id, id);
-      renameSync(latest + "." + id, latest);
-      if (previous && previous !== id)
-        await rpc("terminate", {}, previous).catch(() => {});
-      return { ...ok, stdout: `Published project snapshot ${id}\n` };
+      // Publication, pinning and retirement belong to ap-runtime.
+      return ok;
     }
     case "check":
       if ((await rpc("state")).state !== "running")
