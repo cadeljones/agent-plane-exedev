@@ -51,6 +51,17 @@ function setup(t) {
     },
   };
 }
+test("workspace expiry pauses compute and preserves the disk across restart", async (t) => {
+  const { ok, f, expire, restart } = setup(t);
+  await ok("create", { role: "workspace" });
+  await expire();
+  assert.equal(f.vm.status, "paused");
+  restart();
+  await ok("suspend");
+  assert.equal(f.commands.filter(s => s.startsWith("pause ")).length, 1);
+  await ok("terminate");
+  assert.equal(f.vm, null);
+});
 test("standalone creation, restart, idempotent retry, guarded ownership and deletion", async (t) => {
   const { ok, call, f, restart } = setup(t);
   assert.equal((await ok("create")).state, "running");

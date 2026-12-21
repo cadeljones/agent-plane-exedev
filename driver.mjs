@@ -131,7 +131,7 @@ async function sandbox(p) {
         identity: id,
         project,
         snapshot_id,
-        role: p.build ? "build" : "sandbox",
+        role: p.build ? "build" : p.workspace ? "workspace" : "sandbox",
         resources: { cpus: p.cpus, memory_mib: Math.max(2048, p.memory_mib) },
         expires: p.expires,
       });

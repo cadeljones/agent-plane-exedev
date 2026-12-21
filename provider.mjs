@@ -341,7 +341,7 @@ function worker(api, file, now, workers) {
       const role = p.role ?? "sandbox";
       if (slot && slot.image_id !== p.image_id) throw conflict();
       requireValid(!p.image_id || (role !== "harness" && !p.snapshot_id));
-      requireValid(["sandbox", "harness", "build"].includes(role));
+      requireValid(["sandbox", "workspace", "harness", "build"].includes(role));
       requireValid(
         p.project === undefined ||
           (typeof p.project === "string" &&
@@ -350,7 +350,7 @@ function worker(api, file, now, workers) {
       requireValid(role !== "build" || p.project);
       requireValid(
         p.snapshot_id === undefined ||
-          (role === "sandbox" &&
+          (["sandbox", "workspace"].includes(role) &&
             p.project &&
             typeof p.snapshot_id === "string" &&
             id.test(p.snapshot_id)),
@@ -437,7 +437,8 @@ function worker(api, file, now, workers) {
       if (operation === "state") return missing;
       throw unavailable();
     }
-    if (now() >= slot.expires || vm.info.egressPolicy !== "integrations")
+    const preserve = slot.role === "workspace" && operation === "suspend" && !slot.suspended;
+    if ((!preserve && now() >= slot.expires) || vm.info.egressPolicy !== "integrations")
       throw conflict();
     if (!slot.confirmed)
       save({ ...slot, confirmed: true, created: vm.info.createdAt });
@@ -450,12 +451,12 @@ function worker(api, file, now, workers) {
       )
         throw conflict();
       if (slot.role === "harness") throw conflict();
-      if (!slot.suspended) {
-        save({ ...slot, suspended: true, expires: now() + 3600000 });
-      }
       if (vm.info.status !== "paused") await vm.pause({ signal });
       if ((await inventory(signal))?.info.status !== "paused")
         throw unavailable();
+      if (!slot.suspended) {
+        save({ ...slot, suspended: true, expires: now() + 3600000 });
+      }
       if (operation === "snapshot") {
         save({ ...slot, snapshot: true });
         return {
@@ -690,8 +691,13 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
       await previous;
       signal.throwIfAborted();
       if (p) return await operate(p, signal, known);
-      if (slot && now() >= slot.expires)
-        await remove(await inventory(signal), signal);
+      if (slot && now() >= slot.expires) {
+        // Revocation ends compute, not the disk. Keep the existing bounded
+        // suspended retention window even if the controller is offline.
+        if (slot.role === "workspace" && slot.confirmed && !slot.suspended)
+          await operate({ operation: "suspend", surface_id: runtime, sandbox_id: slot.sandbox }, signal);
+        else await remove(await inventory(signal), signal);
+      }
     } finally {
       pending--;
       release();

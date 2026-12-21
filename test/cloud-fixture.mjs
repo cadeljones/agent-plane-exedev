@@ -36,6 +36,10 @@ export function fixture(cwd) {
         if (f.uncertain) throw new Error("Response lost");
         return json({ ...f.vm, standalone: true });
       }
+      if (f.vm && body === `pause ${f.vm.vm_name}`) {
+        f.vm.status = "paused";
+        return json(f.vm);
+      }
       if (body === `rm ${f.vm?.vm_name}`) {
         const name = f.vm.vm_name;
         f.vm = null;
