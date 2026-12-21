@@ -35,6 +35,13 @@ begin
   raise unless call.call("state")["state"] == "running"
   raise unless call.call("write_file", path: "demo/file", content: "hello")["bytes_written"] == 5
   raise unless call.call("read_file", path: "demo/file")["content"] == "hello"
+  if ENV["TEST_LIVE"] == "1"
+    raise unless call.call("suspend")["identity_bound"] == false
+    raise unless call.call("state")["state"] == "stopped"
+    raise unless call.call("wake",identity:"probe-next")["identity_bound"]
+    raise unless call.call("read_file",path:"demo/file")["content"] == "hello"
+    puts "PASS suspend, stopped state, wake with fresh binding and retained disk"
+  end
   result = call.call("exec_bounded", command: ["/bin/echo", "hello"], max_output_bytes: 3)
   raise unless result["stdout"] == "hel" && result["truncated"] && !result["timed_out"]
   raise unless call.call("exec_bounded", command: ["/bin/sleep", "2"], timeout_ms: 50)["timed_out"]

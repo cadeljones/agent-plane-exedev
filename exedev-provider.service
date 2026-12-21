@@ -1,13 +1,15 @@
 [Unit]
-Description=Agent Plane exe.dev sandbox provider (one test VM)
+Description=Agent Plane exe.dev elastic provider
+StartLimitIntervalSec=60
 After=network-online.target
 
 [Service]
+Environment=AP_MAX_WORKERS=2
 WorkingDirectory=%h/agent-plane-exedev
 ExecStart=%h/agent-plane-exedev/bin/node server.mjs
 RuntimeDirectory=ap-exedev
 RuntimeDirectoryMode=0700
-StateDirectory=ap-exedev
+StateDirectory=ap-exedev-workers
 StateDirectoryMode=0700
 LoadCredential=exe-token:%h/.config/ap-exedev/exe.token
 UMask=0077

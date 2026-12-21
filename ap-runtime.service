@@ -1,0 +1,14 @@
+[Unit]
+Description=Agent Plane runtime with elastic execution
+Requires=exedev-provider.service
+After=exedev-provider.service
+
+[Service]
+ExecStart=%h/agent-plane/target/debug/ap-runtime %h/ap-runtime
+ExecStartPost=/bin/sh -ec 'for n in $(seq 1 50); do test ! -S "$HOME/ap-runtime/runtime.sock" || exit 0; sleep .1; done; exit 1'
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

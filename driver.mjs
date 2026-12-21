@@ -1,0 +1,479 @@
+import { connect } from "node:net";
+import { request } from "node:http";
+import { readFileSync, existsSync, writeFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { createInterface } from "node:readline";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { createHash } from "node:crypto";
+
+const [op, id, sockets, settings, data, harness, mode, expiry] =
+  process.argv.slice(2);
+const ok = { exit_code: 0, stdout: "", stderr: "" };
+if (!/^[0-9a-f]{32}$/.test(id)) throw Error("Invalid job");
+async function rpc(operation, params = {}, target = id) {
+  const socket = connect(
+    `/run/user/${process.getuid()}/ap-exedev/provider.sock`,
+  );
+  socket.setTimeout(13500, () => socket.destroy(Error("Provider timeout")));
+  try {
+    socket.write(
+      JSON.stringify({
+        ...params,
+        surface_id: "exedev",
+        operation,
+        sandbox_id: target,
+      }) + "\n",
+    );
+    let raw = "";
+    socket.setEncoding("utf8");
+    for await (const part of socket) raw += part;
+    const { result, error } = JSON.parse(raw);
+    if (!result)
+      throw Error(`${operation}: ${error?.data?.reason_code ?? "failed"}`);
+    return result;
+  } finally {
+    socket.destroy();
+  }
+}
+async function exec(command, check = true) {
+  const { exit_code, stdout, stderr, truncated, timed_out } = await rpc(
+    "exec_bounded",
+    {
+      command,
+      runtime_control: true,
+      timeout_ms: 8000,
+      max_output_bytes: 65536,
+    },
+  );
+  if (check && (exit_code !== 0 || truncated || timed_out))
+    throw Error(`Guest operation failed (${exit_code})`);
+  return {
+    exit_code: exit_code ?? 124,
+    stdout,
+    stderr: stderr + (truncated ? "\n[truncated]" : ""),
+  };
+}
+async function upload(path, bytes) {
+  const encoded = Buffer.from(bytes).toString("base64");
+  for (let i = 0; i < encoded.length; i += 30000)
+    await exec([
+      "python3",
+      "-I",
+      "-c",
+      "import base64,sys;open(sys.argv[1],sys.argv[2]).write(base64.b64decode(sys.argv[3]))",
+      path,
+      i ? "ab" : "wb",
+      encoded.slice(i, i + 30000),
+    ]);
+}
+// Untrusted repository code runs without network, capabilities, host credentials
+// or access to the guest login user's sudo permissions.
+const isolated = [
+  "sudo",
+  "-n",
+  "sh",
+  "-ec",
+  'limit=$(cat /run/ap-memory); exec systemd-run --scope --quiet --property="MemoryMax=${limit}M" -- "$@"',
+  "sh",
+  "ip",
+  "netns",
+  "exec",
+  "ap",
+  "setpriv",
+  "--reuid=nobody",
+  "--regid=nogroup",
+  "--clear-groups",
+  "--no-new-privs",
+  "--bounding-set=-all",
+  "env",
+  "-i",
+  "HOME=/workspace",
+  "PATH=/usr/local/bin:/usr/bin:/bin",
+  "/bin/sh",
+  "-ec",
+  'cd /workspace/repo; exec "$@"',
+  "sh",
+];
+async function sandbox(p) {
+  switch (op) {
+    case "create": {
+      if (!/^(scratch|[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+)$/.test(p.repository))
+        throw Error("Unsupported repository");
+      // Explicitly staged source archives only. No controller-side checkout of untrusted code.
+      const archive = readFileSync(`sources/${p.repository}.tar.gz`);
+      if (archive.length > 2 * 1024 * 1024)
+        throw Error("Source bundle exceeds limit");
+      if (
+        !Number.isInteger(p.memory_mib) ||
+        p.memory_mib < 256 ||
+        p.memory_mib > 8192
+      )
+        throw Error("Invalid memory");
+      const project = p.scope
+        ? createHash("sha256")
+            .update(p.scope)
+            .update(archive)
+            .update(JSON.stringify([p.setup, p.skip_setup]))
+            .digest("hex")
+        : undefined;
+      const latest = `snapshots/external-${project}`;
+      let snapshot_id;
+      if (p.build) writeFileSync(`jobs/${id}/snapshot-project`, project);
+      else if (project && existsSync(latest)) {
+        const saved = readFileSync(latest, "utf8");
+        if ((await rpc("state", {}, saved)).state === "stopped")
+          snapshot_id = saved;
+      }
+      await rpc("create", {
+        identity: id,
+        project,
+        snapshot_id,
+        role: p.build ? "build" : "sandbox",
+        resources: { cpus: p.cpus, memory_mib: Math.max(2048, p.memory_mib) },
+        expires: p.expires,
+      });
+      await rpc("egress_policy", { mode: "none" });
+      await exec([
+        "sudo",
+        "-n",
+        "sh",
+        "-ec",
+        'echo "$1" > /run/ap-memory',
+        "sh",
+        String(p.memory_mib),
+      ]);
+      if (!snapshot_id) {
+        const source = archive.toString("base64");
+        for (let offset = 0; offset < source.length; offset += 224000)
+          await rpc("stage_source", {
+            offset,
+            block: source.slice(offset, offset + 224000),
+          });
+        await exec([
+          "sh",
+          "-ec",
+          `base64 -d source.b64 > source.tgz; echo '${createHash("sha256").update(archive).digest("hex")}  source.tgz' | sha256sum -c -`,
+        ]);
+        await exec([
+          "sudo",
+          "-n",
+          "install",
+          "-d",
+          "-o",
+          "nobody",
+          "-g",
+          "nogroup",
+          "/workspace",
+          "/workspace/repo",
+        ]);
+        await exec([
+          "sudo",
+          "-n",
+          "install",
+          "-m",
+          "0444",
+          "source.tgz",
+          "/workspace/source.tgz",
+        ]);
+        await exec([
+          ...isolated,
+          "tar",
+          "--no-same-owner",
+          "-xzf",
+          "/workspace/source.tgz",
+        ]);
+      }
+      if (p.git) {
+        await exec([...isolated, "git", "init", "-q"]);
+        await exec([
+          ...isolated,
+          "sh",
+          "-ec",
+          p.git_bootstrap,
+          "sh",
+          "--global",
+          "/workspace/hooks",
+          ...["author", "committer", "co_author"].flatMap((k) => [
+            p.git[k]?.name ?? "",
+            p.git[k]?.email ?? "",
+          ]),
+        ]);
+      }
+      for (const hook of p.build
+        ? ["setup"]
+        : p.skip_setup || snapshot_id
+          ? ["resume"]
+          : ["setup", "resume"])
+        await exec([
+          ...isolated,
+          "sh",
+          "-ec",
+          `if test -f .agents/${hook}; then .agents/${hook}; else ${p[hook] || ":"}\nfi`,
+        ]);
+      return ok;
+    }
+    case "snapshot": {
+      const project = readFileSync(`jobs/${id}/snapshot-project`, "utf8");
+      const latest = `snapshots/external-${project}`;
+      const previous = existsSync(latest) ? readFileSync(latest, "utf8") : null;
+      await exec(["sync"]);
+      await rpc("snapshot", { project });
+      writeFileSync(latest + "." + id, id);
+      renameSync(latest + "." + id, latest);
+      if (previous && previous !== id)
+        await rpc("terminate", {}, previous).catch(() => {});
+      return { ...ok, stdout: `Published project snapshot ${id}\n` };
+    }
+    case "check":
+      if ((await rpc("state")).state !== "running")
+        throw Error("Worker stopped");
+      return ok;
+    case "suspend":
+      await rpc("suspend");
+      return ok;
+    case "wake":
+      await rpc("wake", { identity: p.identity, expires: p.expires });
+      await rpc("egress_policy", { mode: "none" });
+      await exec([
+        "sudo",
+        "-n",
+        "sh",
+        "-ec",
+        'echo "$1" > /run/ap-memory',
+        "sh",
+        String(p.memory_mib),
+      ]);
+      await exec([
+        ...isolated,
+        "sh",
+        "-ec",
+        `if test -f .agents/resume; then .agents/resume; else ${p.resume || ":"}\nfi`,
+      ]);
+      return ok;
+    case "run":
+      return exec([...isolated, "sh", "-c", p.command], false);
+    case "tool":
+      return exec(
+        [
+          ...isolated,
+          "python3",
+          "-I",
+          "-S",
+          "-c",
+          "import sys,io;sys.stdin=io.StringIO(sys.argv[1]);\n" + p.script,
+          JSON.stringify(p.input),
+        ],
+        false,
+      );
+    case "terminate":
+      await rpc("terminate");
+      return ok;
+    default:
+      throw Error("Unknown driver operation");
+  }
+}
+
+function relay(path, body) {
+  const tool = path === "/v1/tools";
+  if (!tool && !["/v1/chat/completions", "/v1/messages"].includes(path))
+    throw Error("Invalid relay path");
+  const headers = { "content-type": "application/json" };
+  if (tool)
+    headers.authorization =
+      "Bearer " + readFileSync(join(settings, "session.token"), "utf8");
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        socketPath: join(sockets, tool ? "sandbox" : "model"),
+        path,
+        method: "POST",
+        headers,
+      },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("error", reject);
+        res.on("data", (chunk) => {
+          text += chunk;
+          if (text.length > 1024 * 1024) res.destroy(Error("Relay limit"));
+        });
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode,
+            type: res.headers["content-type"],
+            body: text,
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.setTimeout(130000, () => req.destroy(Error("Relay timeout")));
+    req.end(body);
+  });
+}
+async function download(name) {
+  const count = Number((await rpc("read_file", { path: name })).content);
+  if (!Number.isInteger(count) || count < 1 || count > 94)
+    throw Error("Invalid relay length");
+  let encoded = "";
+  for (let i = 0; i < count; i++)
+    encoded += (await rpc("read_file", { path: `${name}.${i}` })).content;
+  return gunzipSync(Buffer.from(encoded, "base64"), {
+    maxOutputLength: 4 * 1024 * 1024,
+  });
+}
+async function hosted() {
+  if (harness !== "pi" || mode !== "rpc") throw Error("Expected Pi RPC");
+  const session = JSON.parse(readFileSync(join(settings, "session.json")));
+  if (session.mcp_url) throw Error("MCP transport unavailable");
+  const transcript = join(data, "pi.jsonl");
+  const queue = [];
+  let stop = false;
+  const lines = createInterface({ input: process.stdin });
+  lines.on("line", (s) => {
+    try {
+      const msg = JSON.parse(s);
+      if (
+        [
+          "prompt",
+          "abort",
+          "get_state",
+          "get_messages",
+          "steer",
+          "follow_up",
+        ].includes(msg.type) &&
+        queue.length < 32
+      )
+        queue.push(s);
+    } catch {}
+  });
+  const control = connect(join(sockets, "control"));
+  control.on("error", () => {
+    stop = true;
+  });
+  control.on("close", () => {
+    stop = true;
+  });
+  control.on("data", () => {
+    stop = true;
+  });
+  process.on("SIGTERM", () => {
+    stop = true;
+  });
+  try {
+    await rpc("create", {
+      identity: id,
+      role: "harness",
+      resources: { cpus: 1, memory_mib: 2048 },
+      expires: Number(expiry),
+    });
+    for (const path of ["pi.py", "extension.mjs"])
+      await rpc("write_file", {
+        path,
+        content: readFileSync(new URL(path, import.meta.url), "utf8"),
+      });
+    await rpc("write_file", {
+      path: "config.json",
+      content: JSON.stringify(session),
+    });
+    if (existsSync(transcript))
+      await upload("pi.jsonl", readFileSync(transcript));
+    if (existsSync(join(settings, "AGENTS.md")))
+      await upload("AGENTS.md", readFileSync(join(settings, "AGENTS.md")));
+    await rpc("place_harness", { harness, interface: mode });
+    let ready = false;
+    while (!stop && Date.now() < Number(expiry) * 1000) {
+      const input = queue.shift() ?? "";
+      if (input) await upload("input.tmp", input + "\n");
+      const frame = JSON.parse(
+        (await exec(["python3", "-I", "pi.py", "poll"])).stdout,
+      );
+      if (frame.failed) throw Error("Pi exited");
+      if (frame.ready && !ready) {
+        control.write(Buffer.from([1]));
+        ready = true;
+      }
+      if (frame.saved) {
+        const bytes = await download("saved");
+        writeFileSync(transcript + ".tmp", bytes, { mode: 0o600 });
+        renameSync(transcript + ".tmp", transcript);
+        await exec(["rm", "-f", "saved"]);
+      }
+      if (frame.out) process.stdout.write(Buffer.from(frame.out, "base64"));
+      if (frame.request) {
+        const req = JSON.parse(await download("request"));
+        const response = await relay(req.path, req.body);
+        await upload("answer.tmp", gzipSync(JSON.stringify(response)));
+        await exec(["mv", "answer.tmp", "answer"]);
+      }
+      await delay(150);
+    }
+  } catch (e) {
+    console.error(
+      "Harness transport failure",
+      e.stack?.match(/driver\.mjs:\d+/g),
+      e.message.match(
+        /^(create|exec_bounded|write_file): \w+|^Guest operation failed \(\w+\)|^Pi exited/,
+      )?.[0],
+    );
+    throw e;
+  } finally {
+    lines.close();
+    process.stdin.pause();
+    try {
+      await rpc("terminate");
+    } finally {
+      control.destroy();
+    }
+  }
+}
+try {
+  if (op === "harness") await hosted();
+  else if (op === "preview") {
+    // A browser connection stays open while awaiting the response. Read exactly
+    // one framed HTTP request instead of waiting for the tunnel to close.
+    let bytes = Buffer.alloc(0),
+      complete = false;
+    for await (const chunk of process.stdin) {
+      bytes = Buffer.concat([bytes, chunk]);
+      if (bytes.length > 24000) throw Error("Preview request too large");
+      const end = bytes.indexOf("\r\n\r\n");
+      if (end < 0) continue;
+      const headers = bytes.subarray(0, end).toString("latin1");
+      if (/\r\n(?:transfer-encoding|upgrade):/i.test(headers))
+        throw Error("Unsupported preview encoding");
+      const lengths = headers
+        .split("\r\n")
+        .filter((s) => /^content-length:/i.test(s));
+      if (lengths.length > 1) throw Error("Ambiguous length");
+      const size = lengths.length ? Number(lengths[0].split(":")[1]) : 0;
+      if (
+        !Number.isSafeInteger(size) ||
+        size < 0 ||
+        bytes.length > end + 4 + size
+      )
+        throw Error("Invalid framing");
+      if (bytes.length === end + 4 + size) {
+        complete = true;
+        break;
+      }
+    }
+    if (!complete) throw Error("Incomplete request");
+    const r = await rpc("preview_tunnel", {
+      port: Number(sockets),
+      request: bytes.toString("base64"),
+    });
+    process.stdout.write(Buffer.from(r.response, "base64"));
+  } else {
+    let raw = "";
+    process.stdin.setEncoding("utf8");
+    for await (const chunk of process.stdin) raw += chunk;
+    console.log(JSON.stringify(await sandbox(JSON.parse(raw))));
+  }
+} catch (e) {
+  console.error(
+    `External ${op} failed at ${e.stack?.match(/driver\.mjs:\d+/)?.[0] ?? "transport"}`,
+  );
+  process.exitCode = 1;
+}

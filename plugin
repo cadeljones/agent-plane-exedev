@@ -11,6 +11,7 @@ const mandatory = [
   "terminate",
 ];
 const surface = "exedev";
+const optional = ["suspend","wake","snapshot","place_harness","prepare_image","egress_policy"];
 const socketPath = "/run/ap-exedev/provider.sock";
 
 function error(reason_code, message, corrective_action, code = -32000) {
@@ -55,8 +56,8 @@ async function handle({ jsonrpc, method, params, id }) {
   }
   const operation = method.slice(8);
   if (operation === "capabilities")
-    return { result: { mandatory, optional: [] } };
-  if (!mandatory.includes(operation)) {
+    return { result: { mandatory, optional } };
+  if (![...mandatory,...optional].includes(operation)) {
     return error(
       "unsupported_operation",
       "Unsupported operation.",
@@ -66,7 +67,7 @@ async function handle({ jsonrpc, method, params, id }) {
   }
   if (
     params.operation !== operation ||
-    "sealed_operation_credential" in params
+    "sealed_operation_credential" in params || "runtime_control" in params
   ) {
     return error(
       "unauthorized_operation",

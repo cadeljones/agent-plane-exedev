@@ -1,6 +1,14 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, symlinkSync, readFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  readFileSync,
+  readdirSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -68,6 +76,35 @@ test("standalone creation, restart, idempotent retry, guarded ownership and dele
   assert.equal((await ok("terminate")).already_absent, true);
   assert.equal(f.vm, null);
 });
+test("only a pinned OCI index may select the Linux guest image", async (t) => {
+  const { dir, ok, call, f } = setup(t);
+  const manifest = "sha256:" + "a".repeat(64);
+  const index = JSON.stringify({
+    schemaVersion: 2,
+    manifests: [
+      {
+        platform: { os: "linux", architecture: "arm64" },
+        digest: "sha256:" + "b".repeat(64),
+      },
+      { platform: { os: "linux", architecture: "amd64" }, digest: manifest },
+    ],
+  });
+  const hash = createHash("sha256").update(index).digest("hex");
+  const root = join(dir, "images", hash);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, "repository"), "registry.example/project/base");
+  writeFileSync(join(root, "index.json"), index);
+  const digest = "sha256:" + hash;
+  const { image_id } = await ok("prepare_image", { digest });
+  await ok("create", { image_id });
+  assert.ok(
+    f.commands.some((c) =>
+      c.includes("registry.example/project/base@" + manifest),
+    ),
+  );
+  writeFileSync(join(root, "index.json"), index + " ");
+  assert.ok((await call("prepare_image", { digest })).error);
+});
 test("an untracked tagged VM blocks provisioning and is never adopted", async (t) => {
   const { call, f } = setup(t);
   f.vm = {
@@ -113,14 +150,17 @@ test("argv, exit status, output limits and process deadline in the real guest he
 test("UTF-8 file round trip; reject traversal, symlinks and unsupported policy", async (t) => {
   const { ok, call, dir, f } = setup(t);
   assert.ok((await call("create", { network: { mode: "none" } })).error);
-  assert.ok((await call("create", { resources: { cpus: 2 } })).error);
+  assert.ok((await call("create", { resources: { cpus: 5 } })).error);
   assert.equal(f.commands.length, 0);
   await ok("create");
   const path = "a/b c",
     content = "☀\n";
   assert.equal((await ok("write_file", { path, content })).bytes_written, 4);
   assert.equal((await ok("read_file", { path })).content, content);
-  const original = readFileSync(join(dir, "reservation.json"), "utf8");
+  const reservation = readdirSync(dir).find((name) =>
+    name.startsWith("worker-"),
+  );
+  const original = readFileSync(join(dir, reservation), "utf8");
   symlinkSync(dir, join(dir, "workspace", "link"));
   for (const path of [
     "../reservation.json",
@@ -129,7 +169,7 @@ test("UTF-8 file round trip; reject traversal, symlinks and unsupported policy",
   ]) {
     assert.ok((await call("write_file", { path, content })).error);
   }
-  assert.equal(readFileSync(join(dir, "reservation.json"), "utf8"), original);
+  assert.equal(readFileSync(join(dir, reservation), "utf8"), original);
 });
 test("CLI capability probe, mismatched operation and unsupported feature", () => {
   const run = (method, operation) =>
@@ -150,7 +190,7 @@ test("CLI capability probe, mismatched operation and unsupported feature", () =>
     "unauthorized_operation",
   );
   assert.equal(
-    run("snapshot", "snapshot").error.data.reason_code,
+    run("preview_tunnel", "preview_tunnel").error.data.reason_code,
     "unsupported_operation",
   );
 });

@@ -42,7 +42,14 @@ const surface = {
   workloads: ["sandbox"],
   max_cpus: 1,
   max_memory_mib: 2048,
-  optional_operations: [],
+  optional_operations: [
+    "suspend",
+    "wake",
+    "snapshot",
+    "place_harness",
+    "prepare_image",
+    "egress_policy",
+  ],
   plugin: {
     path: "/fixture/plugin",
     sha256: createHash("sha256").update(readFileSync("plugin")).digest("hex"),

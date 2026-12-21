@@ -12,7 +12,7 @@ export function listen(backend, path) {
     let text = "";
     async function receive(chunk) {
       text += chunk;
-      if (text.length > 65536) return socket.destroy();
+      if (text.length > 230000) return socket.destroy();
       if (!text.includes("\n")) return;
       socket.off("data", receive);
       socket.pause();
@@ -38,7 +38,12 @@ if (import.meta.main) {
   ).trim();
   if (!token || /\s/.test(token))
     throw new Error("Missing or invalid exe-token file");
-  const backend = provider(exedev({ token }), STATE_DIRECTORY);
+  const backend = provider(
+    exedev({ token }),
+    STATE_DIRECTORY,
+    Date.now,
+    Number(process.env.AP_MAX_WORKERS ?? 1),
+  );
   const sweep = () =>
     backend
       .sweep()
