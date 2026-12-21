@@ -67,14 +67,17 @@ export function provider(api, env, now = Date.now) {
       return existing.result;
     }
     const plan = placement(p, env, now());
-    requireValid([...slots.values()].filter(s => s.name).length < capacity, "capacity_exhausted");
-    const slot = { id, binding, expires: plan.expires, harness: plan.harness,
+    requireValid([...slots.values()].filter(s => s.name && !s.retired).length < capacity, "capacity_exhausted");
+    const slot = { id, binding, expires: plan.expires, harness: plan.harness, memory: plan.memory_mib,
       name: `ap-${randomBytes(9).toString("hex")}`, marker: randomBytes(16).toString("hex") };
     save(slot);
     signal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, plan.expires - now()))]);
     try {
+      const inventory = await api.ls(undefined, { signal });
+      requireValid(inventory.filter(v => v.tags.includes(tag)).length < capacity, "capacity_exhausted");
+      const memory = Math.max(2048, Math.ceil(plan.memory_mib / 512) * 512);
       const vm = await api.new({ name: slot.name, tag, comment: slot.marker,
-        standalone: true, "no-email": true, cpu: plan.cpus, memory: `${plan.memory_mib}M`,
+        standalone: true, "no-email": true, cpu: plan.cpus, memory: `${memory}M`,
         image: plan.image, egress: plan.harness ? "all" : "integrations",
         waitUntil: "created", signal });
       requireValid(vm.name === slot.name && vm.info.createdAt);
@@ -119,7 +122,7 @@ export function provider(api, env, now = Date.now) {
         const bounded = AbortSignal.any([cancel, AbortSignal.timeout(slot.expires - now())]);
         const vm = await locate(slot, bounded);
         requireValid(vm, "sandbox_missing");
-        return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded) };
+        return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory) };
       } finally { active.delete(id); }
     });
   }

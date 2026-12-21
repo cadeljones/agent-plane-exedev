@@ -13,7 +13,7 @@ export function requireValid(ok, code = "invalid_parameters") {
 
 export function placement(p, env, now) {
   const harness = p.operation === "place_harness";
-  const { cpus, memory_mib } = p.resources ?? {};
+  const { cpus = 1, memory_mib = 512 } = p.resources ?? {};
   const expires = p.expires_at ?? (harness ? null : Math.floor(now / 1000) + 600);
   requireValid(Number.isSafeInteger(expires) && expires * 1000 > now &&
     expires * 1000 <= now + 3600000);
@@ -68,6 +68,7 @@ test -x /usr/local/bin/ap-harness-guest
 sudo -n install -m 600 ap-guest.env /run/ap-guest.env
 rm ap-guest.env
 sudo -n systemd-run --unit=ap-guest --property=EnvironmentFile=/run/ap-guest.env \
+  --property=MemoryMax=${plan.memory_mib}M --property=MemorySwapMax=0 \
   --property=User=exedev --property=RuntimeMaxSec=${Math.ceil((plan.expires - Date.now()) / 1000)} \
   /usr/local/bin/${plan.argv[0]} ${plan.argv.slice(1).map(quote).join(" ")}`, signal);
     return;
@@ -82,7 +83,7 @@ sudo -n ip -n ap link set lo up
 ${plan.source ? "sudo -n ip netns exec ap runuser -u nobody -- tar xzf - -C /workspace/repo < source.tar.gz" : ""}`, signal);
 }
 
-export async function run(vm, p, expires, signal) {
+export async function run(vm, p, expires, signal, memory) {
   const args = { operation: p.operation };
   if (p.operation === "exec_bounded") {
     const { command, timeout_ms = 5000, max_output_bytes = 32768 } = p;
@@ -106,7 +107,9 @@ export async function run(vm, p, expires, signal) {
   const file = `job-${randomUUID()}`;
   await vm.writeFile(file, JSON.stringify(args), { signal, mode: 0o600 });
   const text = await ssh(vm, `trap 'rm -f ${file}' EXIT
-sudo -n ip netns exec ap runuser -u nobody -- python3 -I /opt/ap-helper.py < ${file}`, signal);
+sudo -n systemd-run --quiet --collect --pipe --wait -p MemoryMax=${memory}M -p MemorySwapMax=0 \
+  -p KillMode=control-group -p RuntimeMaxSec=${Math.max(1, Math.ceil((expires-Date.now())/1000))} \
+  /usr/sbin/ip netns exec ap runuser -u nobody -- python3 -I /opt/ap-helper.py < ${file}`, signal);
   const result = JSON.parse(text);
   if (result.timed_out) result.exit_code = 124;
   return result;

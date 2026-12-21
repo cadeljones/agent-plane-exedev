@@ -14,6 +14,7 @@ function fixture(t) {
   const api = {
     async ls() { return [...machines.values()]; },
     async new(opts) {
+      assert.equal(opts.memory, "2048M");
       const vm = { name: opts.name, tags: [opts.tag], files: {}, commands: [],
         info: { comment: opts.comment, createdAt: "today", status: "running" },
         async waitUntilReady() {},
@@ -47,6 +48,7 @@ test("separate harness and sandbox, pinned guest startup and restart cleanup", a
   assert.equal((await service.request(harness)).status, "starting");
   const [, vm] = machines.values();
   assert.match(vm.commands[0], /ap-harness-guest/);
+  assert.match(vm.commands[0], /MemoryMax=1536M/);
   assert.ok(!vm.commands.join("").includes(harness.guest_bootstrap.guest_auth));
   assert.ok(!readFileSync(join(dir, "host.json"), "utf8").includes(harness.guest_bootstrap.guest_auth));
   const restarted = start();
@@ -68,11 +70,12 @@ test("reject an untrusted callback before provisioning", async t => {
 test("timeout is not a successful command; replacement VM is never deleted", async t => {
   const { start, machines, sandbox } = fixture(t);
   const service = start();
-  await service.request(sandbox);
+  await service.request({ ...sandbox, resources: {} });
   const result = await service.request({ ...sandbox, operation: "exec_bounded",
     command: ["sleep", "60"], max_output_bytes: 262144, timeout_ms: 30000 });
   assert.equal(result.exit_code, 124);
   const [vm] = machines.values();
+  assert.match(vm.commands.at(-1), /MemoryMax=512M/);
   vm.info.comment = "another owner";
   await assert.rejects(service.request({ ...sandbox, operation: "terminate" }), /unauthorized/);
   assert.equal(machines.size, 1);
