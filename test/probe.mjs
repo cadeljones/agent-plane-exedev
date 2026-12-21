@@ -10,6 +10,7 @@ const images=meta.images;
 if(process.env.AP_EXE_LIVE!=='1'||!source)throw Error('Requires live opt-in and template');
 for(const pair of process.argv.slice(2)){
  const [h,mode]=pair.split(':');
+ if(!images[h])throw Error("No template image for "+h);
  const vm=await source.cp({name:'ap-probe-'+randomBytes(6).toString('hex'),cpu:1,memory:'2048M',standalone:true,egress:'integrations',waitUntil:'ssh'});
  try{
  const spec={image:images[h],harness:h,interface:mode,expires:Math.floor(Date.now()/1000)+90,sockets:['control','model'],

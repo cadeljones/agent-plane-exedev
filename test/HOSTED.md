@@ -34,6 +34,6 @@ real inference against a local OpenAI-compatible model named `fixture` at
 
 For startup-only checks use `AP_TEST_TOKEN="$AP_TEST_CREDENTIAL" node
 test/probe.mjs pi:rpc pi:tui claude:stream-json claude:tui codex:rpc
-codex:stream-json codex:tui agy:rpc agy:stream-json agy:tui`. This matrix
+codex:stream-json codex:tui`. This matrix
 does not establish model compatibility. Check inventory after failure and
 retire the paused template separately.
