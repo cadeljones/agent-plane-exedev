@@ -4,6 +4,9 @@
   "tier": "elastic",
   "os": "linux",
   "arch": "amd64",
+  "workloads": ["sandbox"],
+  "max_cpus": 4,
+  "max_memory_mib": 8192,
   "runtimes": ["exedev", "cloud"],
   "operations": [
     "create", "terminate", "state", "exec_bounded",
