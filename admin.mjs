@@ -23,17 +23,22 @@ async function rpc(operation, params = {}) {
 }
 
 function enrollment() {
-  if (flags.some(f => !["--snapshots", "--images", "--offline", "--previews"].includes(f))) throw Error("Unknown enrollment option");
+  if (flags.some(f => !["--snapshots", "--images", "--offline", "--previews", "--harnesses"].includes(f))) throw Error("Unknown enrollment option");
   descriptor.operations = descriptor.operations.filter(op => (op !== "snapshot" || flags.includes("--snapshots")) &&
     (op !== "egress_policy" || !flags.includes("--offline")));
   if (flags.includes("--images")) descriptor.operations.push("prepare_image");
   if (flags.includes("--previews")) descriptor.operations.push("preview_tunnel");
+  if (flags.includes("--harnesses")) {
+    descriptor.operations.push("place_harness");
+    descriptor.workloads.push("harness");
+    descriptor.metadata.signed_harness = true;
+  }
   return descriptor;
 }
 
 async function main() {
   if (command === "descriptor") return enrollment();
-  const caps = await rpc("capabilities");
+  const caps = await rpc("capabilities", {health: command === "doctor" || flags.includes("--harnesses")});
   if (command === "enroll") {
     const url = new URL(process.env.PROVISIONER_URL);
     if (url.username || url.password || (url.protocol !== "https:" &&
@@ -60,7 +65,8 @@ async function main() {
   const token = readFileSync(join(homedir(), ".config/ap-exedev/exe.token"), "utf8").trim();
   const api = exedev({token});
   const workers = (await api.ls(undefined, {signal: AbortSignal.timeout(15000)}))
-    .filter(vm => vm.tags.includes("ap-native-worker"));
+    .filter(vm => vm.tags.includes("ap-native-worker") ||
+      (vm.tags.includes("ap-harness-template") && /^ap-[a-f0-9]{18}$/.test(vm.name)));
   const slots = readdirSync(state).filter(n => n.endsWith(".json"))
     .map(n => JSON.parse(readFileSync(join(state, n)))).filter(s => s.name);
   const inventory = workers.map(vm => {
@@ -69,7 +75,7 @@ async function main() {
     return { vm: vm.name, status: vm.info.status, owner: slot ? (slot.snapshot ?? slot.id) : "unmatched",
       cleanupPending: Boolean(slot?.retired), expires: slot?.expires, publishBy: slot?.pendingUntil };
   });
-  return command === "inventory" ? inventory : { socket, state, workers: inventory.length,
+  return command === "inventory" ? inventory : { socket, state, template: caps.template, workers: inventory.length,
     unmatched: inventory.filter(v => v.owner === "unmatched").length, operations: caps.operations };
 }
 try {

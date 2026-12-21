@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -62,20 +62,13 @@ function fixture(t) {
   return { machines, start, sandbox, harness, dir, expire: (ms = 101000) => { now += ms; } };
 }
 
-test("separate harness and sandbox, pinned guest startup and restart cleanup", async t => {
-  const { start, machines, harness, sandbox, expire, dir } = fixture(t);
+test("legacy guest settings cannot launch a harness and restart reclaims expired workers", async t => {
+  const { start, machines, harness, sandbox, expire } = fixture(t);
   const service = start();
   await service.request(sandbox);
-  assert.equal((await service.request(harness)).status, "starting");
-  const [, vm] = machines.values();
-  assert.match(vm.commands[0], /ap-harness-guest/);
-  assert.match(vm.commands[0], /MemoryMax=1536M/);
-  assert.ok(!vm.commands.join("").includes(harness.guest_bootstrap.guest_auth));
-  assert.ok(!readFileSync(join(dir, "host.json"), "utf8").includes(harness.guest_bootstrap.guest_auth));
+  await assert.rejects(service.request(harness), /unsupported/);
   const restarted = start();
-  await restarted.request({ surface_id: "exedev", operation: "terminate", sandbox_id: "host", harness_id: "host" });
   assert.equal(machines.size, 1);
-  await assert.rejects(start().request(harness), /unauthorized/);
   expire();
   await restarted.sweep();
   assert.equal(machines.size, 0);
@@ -168,7 +161,7 @@ test("OCI preparation is opt-in, pinned to a staged index and survives restart",
 test("reject an untrusted callback before provisioning", async t => {
   const { start, machines, harness } = fixture(t);
   harness.guest_bootstrap.control_url = "https://other.example";
-  await assert.rejects(start().request(harness), /unauthorized/);
+  await assert.rejects(start().request(harness), /unsupported/);
   assert.equal(machines.size, 0);
 });
 

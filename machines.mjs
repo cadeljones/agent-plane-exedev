@@ -6,13 +6,12 @@ const helper = readFileSync(new URL("./guest.py", import.meta.url));
 const relay = readFileSync(new URL("./egress.py", import.meta.url));
 const services = readFileSync(new URL("./services.py", import.meta.url));
 const preview = readFileSync(new URL("./preview.py", import.meta.url));
-const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 export function requireValid(ok, code = "invalid_parameters") {
   if (!ok) throw Object.assign(new Error(code), { reason: code });
 }
 
-export function placement(p, env, now) {
+export function placement(p, now) {
   const harness = p.operation === "place_harness";
   const { cpus = 1, memory_mib = 512 } = p.resources ?? {};
   const expires = p.expires_at ?? (harness ? null : Math.floor(now / 1000) + 600);
@@ -20,32 +19,20 @@ export function placement(p, env, now) {
     expires * 1000 <= now + 3600000);
   requireValid(Number.isInteger(cpus) && cpus >= 1 && cpus <= 4 &&
     Number.isInteger(memory_mib) && memory_mib >= 512 && memory_mib <= 8192);
-  const plan = { harness, cpus, memory_mib, expires: expires * 1000 };
-  if (!harness) {
-    requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
-    requireValid(!p.network, "unsupported_operation");
-    return plan;
+  requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
+  requireValid(!p.network, "unsupported_operation");
+  const git = {};
+  if (p.git_identity) {
+    for (const role of ["author", "committer"]) {
+      const person = p.git_identity[role] ?? p.git_identity.author;
+      for (const field of ["name", "email"]) {
+        const value = person?.[field];
+        requireValid(typeof value === "string" && value.trim() && Buffer.byteLength(value) <= 256 && !/[<>\r\n\0]/.test(value));
+        git[`GIT_${role}_${field}`.toUpperCase()] = value;
+      }
+    }
   }
-  const b = p.guest_bootstrap;
-  requireValid(typeof p.harness === "string" && identifier.test(p.harness) &&
-    typeof p.interface === "string" && identifier.test(p.interface) &&
-    typeof b?.guest_auth === "string" && /^[\w-]{43}$/.test(b.guest_auth));
-  const argv = ["ap-harness-guest", "remote", p.harness, p.interface, String(expires)];
-  requireValid(JSON.stringify(b.command) === JSON.stringify(argv));
-  const origin = env.AP_CONTROL_ORIGIN;
-  requireValid(origin?.startsWith("https://") && new URL(origin).origin === origin &&
-    b.control_url === `${origin}/v1/harnesses/${p.harness_id}/guest`, "unauthorized_operation");
-  const image = JSON.parse(env.AP_GUEST_IMAGES || "{}")[p.harness];
-  requireValid(typeof image === "string" && /@sha256:[a-f0-9]{64}$/.test(image),
-    "unsupported_operation");
-  const variables = { AP_CONTROL_URL: b.control_url, AP_GUEST_TOKEN: b.guest_auth };
-  for (const name of ["model_upstream", "mcp_upstream"]) {
-    if (!b[name]) continue;
-    const key = `AP_${name.toUpperCase()}`;
-    requireValid(b[name] === env[key] && /^[\w.-]+:\d{1,5}$/.test(b[name]), "unauthorized_operation");
-    variables[key] = b[name];
-  }
-  return { ...plan, image, argv, variables };
+  return { harness, cpus, memory_mib, git, expires: expires * 1000 };
 }
 
 async function ssh(vm, command, signal) {
@@ -97,23 +84,13 @@ git archive --format=tar.gz "$(git write-tree)"`;
 export async function initialize(vm, plan, signal) {
   await vm.waitUntilReady({ signal, waitUntil: "ssh", timeoutMs: 60000 });
   const options = { signal, mode: 0o600 };
-  if (plan.harness) {
-    const data = Object.entries(plan.variables).map(([k, v]) => `${k}=${v}\n`).join("");
-    await vm.writeFile("ap-guest.env", data, options);
-    await ssh(vm, `set -eu
-test -x /usr/local/bin/ap-harness-guest
-sudo -n install -m 600 ap-guest.env /run/ap-guest.env
-rm ap-guest.env
-sudo -n systemd-run --unit=ap-guest --property=EnvironmentFile=/run/ap-guest.env \
-  --property=MemoryMax=${plan.memory_mib}M --property=MemorySwapMax=0 \
-  --property=User=exedev --property=RuntimeMaxSec=${Math.ceil((plan.expires - Date.now()) / 1000)} \
-  /usr/local/bin/${plan.argv[0]} ${plan.argv.slice(1).map(quote).join(" ")}`, signal);
-    return;
-  }
   await vm.writeFile("ap-helper.py", helper, options);
+  await vm.writeFile("ap-git.json", JSON.stringify(plan.git), options);
   if (plan.source) await vm.writeFile("source.tar.gz", plan.source, options);
   await ssh(vm, `set -eu
 sudo -n install -m 555 ap-helper.py /opt/ap-helper.py
+sudo -n install -m 444 ap-git.json /opt/ap-git.json
+rm ap-git.json
 sudo -n install -d -m 700 -o nobody /workspace/repo
 test -e /run/netns/ap || sudo -n ip netns add ap
 sudo -n ip -n ap link set lo up
@@ -166,7 +143,7 @@ ${check}`, signal);
   await vm.egress(network.mode === "none" ? "integrations" : "all", { signal });
 }
 
-export async function run(vm, p, expires, signal, memory, network) {
+export async function run(vm, p, expires, signal, memory, network, progress) {
   const args = { operation: p.operation };
   if (p.operation === "exec_bounded") {
     const { command, timeout_ms = 5000, max_output_bytes = 32768 } = p;
@@ -178,6 +155,7 @@ export async function run(vm, p, expires, signal, memory, network) {
     requireValid(Number.isFinite(deadline_ms) && deadline_ms > Date.now());
     Object.assign(args, { command, timeout_ms: Math.min(timeout_ms, 600000),
       deadline_ms, max_output_bytes });
+    if (progress) args.progress = true;
   } else {
     requireValid(["read_file", "write_file"].includes(p.operation) &&
       typeof p.path === "string" && !p.path.includes("\0"));
@@ -194,10 +172,27 @@ export async function run(vm, p, expires, signal, memory, network) {
   const launch = network && p.operation === "exec_bounded" ? relayCommand("run", network) :
     "/usr/sbin/ip netns exec ap runuser -u nobody -- python3 -I /opt/ap-helper.py";
   await vm.writeFile(file, JSON.stringify(args), { signal, mode: 0o600 });
-  const text = await ssh(vm, `trap 'rm -f ${file}' EXIT
+  const script = `trap 'rm -f ${file}' EXIT
 sudo -n systemd-run --quiet --collect --pipe --wait --slice=apwork.slice -p MemoryMax=${memory}M -p MemorySwapMax=0 \
   -p KillMode=control-group -p RuntimeMaxSec=${Math.max(1, Math.ceil((expires-Date.now())/1000))} \
-  ${launch} < ${file}`, signal);
+  ${launch} < ${file}`;
+  let text;
+  if (!progress) text = await ssh(vm, script, signal);
+  else {
+    let buffer = "";
+    const response = await vm.ssh(script, {signal, capture: false, onStdout(chunk) {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      requireValid(buffer.length <= 4 * 1024 * 1024);
+      for (const line of lines) {
+        if (!line) continue;
+        if (line.startsWith("[")) progress(Buffer.from(JSON.parse(line)[1], "base64"));
+        else text = line;
+      }
+    }});
+    requireValid(response.exitCode === 0 && text, "guest_operation_failed");
+  }
   const result = JSON.parse(text);
   if (result.timed_out) result.exit_code = 124;
   return result;

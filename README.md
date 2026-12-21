@@ -27,7 +27,7 @@ PROVISIONER_URL=http://127.0.0.1:39010 node admin.mjs enroll < /path/to/provisio
 
 Use the actual loopback address or HTTPS URL. `node admin.mjs descriptor`
 prints the stock registration without making a request. Both commands accept
-`--snapshots`, `--images`, `--previews` and `--offline` (omit HTTPS egress). The default
+`--snapshots`, `--images`, `--previews`, `--harnesses` and `--offline` (omit HTTPS egress). The default
 is sandbox-only, without signed snapshots. `node admin.mjs retire snap-…`
 permanently removes a retained disk; only retire snapshots no longer in use.
 
@@ -108,7 +108,7 @@ locally. The private socket authorizes operations; identity is not a bearer toke
 Stage trusted archives without a leading directory under
 `$STATE_DIRECTORY/sources/OWNER/REPO.tar.gz`. The guest requires Python 3,
 sudo, iproute2, runuser and tar. Workloads start offline. Harness placement
-is not advertised. Preview tunnels are opt-in.
+and preview tunnels are opt-in.
 
 Text reads and writes support up to 512 KiB within the 1 MiB JSON request
 limit. For binary artifacts use `read_file` with `encoding: "base64"` and
@@ -116,6 +116,76 @@ limit. For binary artifacts use `read_file` with `encoding: "base64"` and
 Each response contains up to 512 KiB of file data. The descriptor signals
 `binary_reads`, `workspace_hooks` and `service_command` for provisioners
 that support automated preparation and artifact capture.
+
+`exec_bounded` with `progress: true` exposes a live copy of bounded output
+through `state` with `include_log: true` while the command runs. Save the
+final receipt for completed commands. `git_identity` accepts author and
+optional committer objects (name and email only) for Git subprocesses.
+
+## Signed harness hosting
+
+Requires a compatible control plane. At Agent Plane `7dd95d0`, the stock
+provisioner does not forward the signed grant or workspace binding and
+its remote pane wire format differs from the CLI. Keep sandbox-only
+enrollment there. A compatible provisioner must send `harness_grant` on
+`place_harness`, the signed workspace `token_sha256` as `workspace_binding`
+on create, authenticate pane signatures and serve `{offset,data,closed}`
+frames. Use the broker runtime ID `exedev`. Configure `PROVISIONER_PUBLIC_URL`
+to match `AP_CONTROL_ORIGIN` exactly. Use HTTPS or host loopback.
+
+Build the Linux amd64 `ap-harness-guest` binary from a trusted Agent Plane
+checkout (`cargo build --release --locked -p ap-harness-guest`). Use a
+libc compatible with the launcher images. The next command creates a
+billable builder, runs the upstream Dockerfiles, records immutable local
+image IDs and pauses the VM. The paused disk remains billable.
+
+```sh
+node prepare-host.mjs ~/agent-plane ~/agent-plane/target/release/ap-harness-guest \
+  ~/.config/ap-exedev/template.json --build
+```
+
+Example `~/.config/ap-exedev/native.env` (replace UID and paths):
+
+```ini
+AP_HOST_SOCKET=/run/user/1000/ap-host/runtime.sock
+AP_HOST_TEMPLATE=/home/exedev/.config/ap-exedev/template.json
+AP_CONTROL_ORIGIN=http://127.0.0.1:39222
+AP_MAX_WORKERS=4
+AP_SESSION_DAYS=7
+```
+
+The trusted runtime reads `lease.pub` (broker Ed25519 public key, PEM)
+and `host.key` (broker harness host key, 64 hex characters) from
+`AP_HOST_KEYS`. Keep these outside VM images and provider state. Example
+`~/.config/ap-exedev/runtime.env`:
+
+```ini
+AP_HOST_KEYS=/path/to/private/host-keys
+AP_MODEL_SOCKET=/path/to/model-gateway.sock
+AP_DISPATCHER_SOCKET=/path/to/dispatcher.sock
+AP_MCP_SOCKET=/path/to/mcp-gateway.sock
+```
+
+Omit the last two only when not using on-demand workspaces or external
+MCP respectively. `./install.sh` installs the runtime user service when
+`runtime.env` exists. The two user units share a Unix trust boundary.
+For privilege separation run `node runtime-host.mjs` under a separate
+trusted account, set `AP_HOST_SOCKET` there and grant the provider access
+only to that socket. `node admin.mjs doctor` checks template ownership,
+paused state, runtime connectivity and gateway socket presence. Enroll
+with `--harnesses` after checking a real model route.
+
+Each harness uses one dedicated clone, separate from any tool workspace.
+Supported launch modes: Pi RPC/TUI, Claude stream-json/TUI, Codex and agy
+RPC/stream-json/TUI. The container uses only loopback and bridged sockets;
+host OAuth mounts and direct provider Internet access are not provided.
+Model and MCP authorization is added by the trusted runtime. Tool workspace
+access requires matching session, scope and binding. A normal suspend saves
+compressed `/data` under the private state directory (`sessions`, under
+32 MiB per archive). Expired archives are pruned hourly. Abrupt host failure
+can lose changes since the last save; orphan clones are reclaimed on restart.
+Drain sessions before replacing the service or template. Retire an old
+template with `node prepare-host.mjs --retire OLD_MANIFEST EXACT_VM_NAME`.
 
 ## Long-running services
 

@@ -32,9 +32,10 @@ export function credentials(env) {
   requireValid(!env.AP_REQUIRE_SEALED || ["all", "create"].includes(env.AP_REQUIRE_SEALED));
   return {
     async authorize(params) {
-      const { operation, sandbox_id, operation_id, compartment, sealed_operation_credential: envelope } = params;
+      const { operation, operation_id, compartment, sealed_operation_credential: envelope } = params;
+      const sandbox_id = params.harness_id ?? params.sandbox_id;
       if (!("sealed_operation_credential" in params)) {
-        requireValid(!requireAll && !["create", "prepare_image"].includes(operation), denied);
+        requireValid(!requireAll && !["create", "prepare_image", "place_harness"].includes(operation), denied);
         return;
       }
       const now = Math.floor(Date.now() / 1000);
@@ -42,7 +43,7 @@ export function credentials(env) {
         typeof sandbox_id === "string" && sandbox_id === envelope.sandbox_id &&
         typeof envelope.jti === "string" && /^[0-9a-f]{32}$/.test(envelope.jti) &&
         Number.isSafeInteger(envelope.exp) && envelope.exp > now && envelope.exp <= now + 60, denied);
-      requireValid(await check(path, { operation, sandbox_id, operation_id, compartment, envelope }), denied);
+      requireValid(await check(path, { operation, sandbox_id, operation_id, compartment, harness: !!params.harness_id, envelope }), denied);
       requireValid(envelope.exp * 1000 > Date.now(), denied);
       try {
         writeFileSync(join(dir, `${envelope.exp}-${envelope.jti}`), "", { flag: "wx", mode: 0o600, flush: true });

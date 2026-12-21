@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent Plane trusted harness runtime
+Before=exedev-native.service
+
+[Service]
+EnvironmentFile=%h/.config/ap-exedev/runtime.env
+WorkingDirectory=%h/exedev-native
+ExecStart=/usr/bin/env node runtime-host.mjs
+RuntimeDirectory=ap-host
+RuntimeDirectoryMode=0700
+Environment=AP_HOST_SOCKET=%t/ap-host/runtime.sock
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -66,6 +66,9 @@ def execute(args):
                     available = limit - len(stream) if workload else limit
                     truncated |= len(block) > available
                     stream.extend(block[:available])
+                    if args.get("progress") and available:
+                        chunk = base64.b64encode(block[:available]).decode("ascii")
+                        print(json.dumps([key.data, chunk]), flush=True)
                     if not workload:
                         limit = max(0, limit - len(block))
         except subprocess.TimeoutExpired:
@@ -102,6 +105,8 @@ def run(args):
     os.environ["HOME"] = "/workspace/home"
     os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin"
     if args["operation"] == "exec_bounded":
+        with open("/opt/ap-git.json") as identity:
+            os.environ.update(json.load(identity))
         return execute(args)
     parts = args["path"].split("/")
     if any(p in ("", ".", "..") for p in parts):
