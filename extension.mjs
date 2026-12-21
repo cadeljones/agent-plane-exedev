@@ -1,6 +1,25 @@
 import { readFileSync } from "node:fs";
 import { request } from "node:http";
 
+// The Pi transcript and next model request embed the JSON as a string.
+// Budget for that second round of escaping without shrinking driver output.
+export function modelToolText(result) {
+  const maxBytes = 24 * 1024;
+  const view = { ...result };
+  const bytes = () => Buffer.byteLength(JSON.stringify(JSON.stringify(view)));
+  if (bytes() > maxBytes) {
+    view.truncated = true;
+    view.notice = "Output truncated for the model; request a smaller range.";
+    while (bytes() > maxBytes) {
+      const field = (view.stdout?.length ?? 0) >= (view.stderr?.length ?? 0)
+        ? "stdout" : "stderr";
+      if (!view[field]?.length) throw Error("Unexpected oversized tool result");
+      view[field] = view[field].slice(0, Math.floor(view[field].length / 2));
+    }
+  }
+  return JSON.stringify(view);
+}
+
 // Node fetch's default headers timeout is shorter than a workspace tool.
 function workspaceTool(url, signal, body) {
   return new Promise((resolve, reject) => {
@@ -72,7 +91,7 @@ export default function extension(pi) {
           ),
         );
         return {
-          content: [{ type: "text", text: JSON.stringify(result) }],
+          content: [{ type: "text", text: modelToolText(result) }],
           details: {},
         };
       },
