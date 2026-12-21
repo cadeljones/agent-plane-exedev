@@ -21,6 +21,9 @@ const runtime = "exedev";
 const profile = { cpus: 1, memory_mib: 2048 };
 const leaseMs = 10 * 60_000;
 const maxLeaseMs = 3600000;
+// Guest deadlines remain authoritative. Allow the SSH stream to deliver the
+// final exit status and partial output, but never extend the signed lease.
+const toolDrainMs = 4000;
 const fencePath = (dir, sandbox) =>
   join(dir, `retired-${createHash("sha256").update(sandbox).digest("hex")}`);
 
@@ -735,7 +738,9 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
       args.deadline_ms = start + remaining;
       signal = AbortSignal.any([
         workload.signal,
-        AbortSignal.timeout(remaining),
+        AbortSignal.timeout(Math.min(
+          slot.expires - start, remaining + (p.workload === "tool" ? toolDrainMs : 0),
+        )),
       ]);
       signal.throwIfAborted();
     }
@@ -797,7 +802,9 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
       if (limit) {
         const remaining = deadline - now();
         if (remaining <= 0) throw busy();
-        const signals = [revoked, AbortSignal.timeout(remaining)];
+        const signals = [revoked, AbortSignal.timeout(
+          remaining + (p.workload === "tool" ? toolDrainMs : 0),
+        )];
         if (disconnected) signals.push(disconnected);
         const work = AbortSignal.any(signals);
         work.throwIfAborted();
