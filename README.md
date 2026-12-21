@@ -1,10 +1,11 @@
 # Native exe.dev compute surface (development)
 
-Targets Agent Plane `4f27fb7`. The provisioner sends v1 JSON-RPC directly
+Tested with Agent Plane `ad88255`. The provisioner sends v1 JSON-RPC directly
 to a private Unix socket. Only the service receives the exe.dev management
 credential. The executable `plugin` is a thin stdio client for `ap surface verify`.
 
-Use Linux with systemd and Node 24.12+ on the provider host. Install the
+Use Linux with systemd and Node 24.12+ on the provider host. Tests also
+require Python 3.10+. Install the
 checkout at `~/exedev-native` for the example service. Use a dedicated user
 and fresh state directory. `npm test` uses a simulated SDK.
 
@@ -40,8 +41,24 @@ CLI verifier's sandbox-ID placeholder the provider generates a fresh identity
 locally. The private socket authorizes operations; identity is not a bearer token.
 Stage trusted archives without a leading directory under
 `$STATE_DIRECTORY/sources/OWNER/REPO.tar.gz`. The guest requires Python 3,
-sudo, iproute2, runuser and tar. Workload commands run without external
-network access. Unsupported: public networking, harness placement and previews.
+sudo, iproute2, runuser and tar. Workloads start offline. Harness placement
+and preview tunnels are not advertised.
+
+## Network access
+
+`egress_policy` takes the broker's normalized network object. `none` keeps
+the namespace offline. `allowlist` and `public` enable HTTPS CONNECT to
+public IPv4 destinations on port 443 for proxy-aware commands. Hostnames
+and `*.domain` rules apply to the CONNECT target, not encrypted traffic
+inside a tunnel. DNS results are checked against private ranges and
+`deny_cidrs` before dialing. Private grants are unsupported and rejected.
+Direct connections, arbitrary ports and protocols such as SSH remain offline.
+
+The VM host switches to exe.dev `all` egress while enabled. Workloads keep
+their loopback-only namespace and get a per-command `HTTPS_PROXY`. Suspend
+and snapshot sealing reset the VM to `integrations`; wake restores the
+policy and clones start offline. Omit `egress_policy` from enrollment if
+you need VM-wide integration-only egress or unrestricted TCP networking.
 
 The minimum VM is 2 GiB. Smaller requests use a workload cgroup limit.
 An empty MCP resource request defaults to 1 CPU and 512 MiB. VM billing

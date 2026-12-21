@@ -2,11 +2,11 @@ import { randomBytes, createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { initialize, placement, requireValid, run, suspend, wake } from "./machines.mjs";
+import { configureNetwork, initialize, placement, requireValid, run, suspend, wake } from "./machines.mjs";
 
 const tag = "ap-native-worker";
 export const computeOperations = Object.freeze(["create", "terminate", "state",
-  "exec_bounded", "read_file", "write_file", "suspend", "wake", "snapshot"]);
+  "exec_bounded", "read_file", "write_file", "suspend", "wake", "snapshot", "egress_policy"]);
 const operations = new Set([...computeOperations, "place_harness"]);
 
 function identityDigest(value) {
@@ -87,6 +87,7 @@ export function provider(api, env, now = Date.now) {
       "capacity_exhausted");
     const vm = await locate(slot, signal);
     requireValid(vm?.info.status === "running", "sandbox_stopped");
+    if (slot.network) await vm.egress("integrations", { signal });
     await suspend(vm, signal);
     requireValid((await locate(slot, signal))?.info.status === "paused", "snapshot_pending");
     signal.throwIfAborted();
@@ -219,6 +220,7 @@ export function provider(api, env, now = Date.now) {
         const vm = await locate(slot, bounded);
         requireValid(vm, "sandbox_missing");
         if (p.operation === "suspend") {
+          if (slot.network) await vm.egress("integrations", { signal: bounded });
           if (vm.info.status !== "paused") await suspend(vm, bounded);
           requireValid((await locate(slot, bounded))?.info.status === "paused", "suspend_pending");
           if (slot.identity) save({ ...slot, identity: null, binding: null,
@@ -240,6 +242,7 @@ export function provider(api, env, now = Date.now) {
           const deadline = AbortSignal.any([bounded, AbortSignal.timeout(expires - now())]);
           if (slot.identity) save({ ...slot, identity: null, binding: null, revoked });
           await wake(vm, deadline);
+          if (slot.network) await configureNetwork(vm, slot.network, deadline);
           deadline.throwIfAborted();
           save({ ...slot, binding: null, identity, revoked, expires });
           return { sandbox_id: id, state: "running" };
@@ -247,7 +250,17 @@ export function provider(api, env, now = Date.now) {
         requireValid(slot.identity && vm.info.status === "running", "sandbox_stopped");
         if (p.identity !== undefined)
           requireValid(identityDigest(p.identity) === slot.identity, "unauthorized_operation");
-        return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory) };
+        if (p.operation === "egress_policy") {
+          // A failed restriction must not leave the previous relay available.
+          if (slot.network) {
+            save({ ...slot, network: null });
+            await vm.egress("integrations", { signal: bounded });
+          }
+          await configureNetwork(vm, p.network, bounded);
+          save({ ...slot, network: p.network.mode === "none" ? null : p.network });
+          return { sandbox_id: id, applied: true };
+        }
+        return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory, slot.network) };
       } finally { active.delete(id); }
     });
   }
