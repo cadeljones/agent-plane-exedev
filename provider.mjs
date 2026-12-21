@@ -2,12 +2,17 @@ import { randomBytes, createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { initialize, placement, requireValid, run, seal, wake } from "./machines.mjs";
+import { initialize, placement, requireValid, run, suspend, wake } from "./machines.mjs";
 
 const tag = "ap-native-worker";
 export const computeOperations = Object.freeze(["create", "terminate", "state",
   "exec_bounded", "read_file", "write_file", "suspend", "wake", "snapshot"]);
 const operations = new Set([...computeOperations, "place_harness"]);
+
+function identityDigest(value) {
+  requireValid(typeof value === "string" && value.trim() && value.length <= 1024 && !value.includes("\0"));
+  return createHash("sha256").update(value).digest("hex");
+}
 
 function scope(p) {
   for (const v of [p.project, p.compartment])
@@ -82,7 +87,7 @@ export function provider(api, env, now = Date.now) {
       "capacity_exhausted");
     const vm = await locate(slot, signal);
     requireValid(vm?.info.status === "running", "sandbox_stopped");
-    await seal(vm, signal);
+    await suspend(vm, signal);
     requireValid((await locate(slot, signal))?.info.status === "paused", "snapshot_pending");
     signal.throwIfAborted();
     // A different build may have finished sealing while this VM paused.
@@ -103,7 +108,7 @@ export function provider(api, env, now = Date.now) {
     const binding = createHash("sha256").update(JSON.stringify(p)).digest("hex");
     const existing = slots.get(id);
     if (existing) {
-      requireValid(!existing.retired && existing.ready && existing.expires > now() &&
+      requireValid(!existing.retired && existing.ready && existing.identity && existing.expires > now() &&
         existing.binding === binding && (await locate(existing, signal))?.info.status === "running",
         "unauthorized_operation");
       return existing.result;
@@ -111,7 +116,7 @@ export function provider(api, env, now = Date.now) {
     const plan = placement(p, env, now());
     requireValid([...slots.values()].filter(s => s.name && !s.retired && !s.snapshot).length < capacity, "capacity_exhausted");
     const slot = { id, binding, expires: plan.expires, harness: plan.harness, memory: plan.memory_mib,
-      identity: createHash("sha256").update(p.identity ?? id).digest("hex"),
+      identity: identityDigest(p.identity ?? id),
       scope: p.project != null || p.compartment != null ? scope(p) : undefined,
       name: `ap-${randomBytes(9).toString("hex")}`, marker: parent?.marker ?? randomBytes(16).toString("hex") };
     save(slot);
@@ -170,7 +175,7 @@ export function provider(api, env, now = Date.now) {
       const current = slots.get(id);
       const vm = current?.snapshot ? null : await locate(current, signal);
       return { sandbox_id: id, state: !vm ? "missing" :
-        vm.info.status === "paused" ? "stopped" : "running" };
+        !current.identity || vm.info.status === "paused" ? "stopped" : "running" };
     }
     return exclusive(id, async () => {
       const previous = slots.get(id);
@@ -207,25 +212,41 @@ export function provider(api, env, now = Date.now) {
         requireValid(slot?.ready && !slot.harness && !slot.retired && slot.expires > now(),
           "unauthorized_operation");
         const bounded = AbortSignal.any([cancel, AbortSignal.timeout(slot.expires - now())]);
-        if (p.operation === "snapshot") return await snapshot(slot, p, bounded);
+        if (p.operation === "snapshot") {
+          requireValid(slot.identity, "sandbox_stopped");
+          return await snapshot(slot, p, bounded);
+        }
         const vm = await locate(slot, bounded);
         requireValid(vm, "sandbox_missing");
         if (p.operation === "suspend") {
-          if (vm.info.status !== "paused") await vm.pause({ signal: bounded });
+          if (vm.info.status !== "paused") await suspend(vm, bounded);
           requireValid((await locate(slot, bounded))?.info.status === "paused", "suspend_pending");
+          if (slot.identity) save({ ...slot, identity: null, binding: null,
+            revoked: [...(slot.revoked ?? []), slot.identity] });
           return { sandbox_id: id, state: "stopped" };
         }
         if (p.operation === "wake") {
-          requireValid(typeof p.identity === "string" &&
-            createHash("sha256").update(p.identity).digest("hex") === slot.identity,
-          "unauthorized_operation");
+          // The CLI verifier uses the public sandbox ID as a placeholder.
+          // Never reactivate that identity; mint a fresh local one instead.
+          const identity = identityDigest(p.identity === id ? randomBytes(32).toString("hex") : p.identity);
           const expires = p.expires_at === undefined ? slot.expires : p.expires_at * 1000;
-          requireValid(Number.isSafeInteger(expires) && expires > now() && expires <= now() + 3600000);
-          await wake(vm, AbortSignal.any([bounded, AbortSignal.timeout(expires - now())]));
-          save({ ...slot, expires });
+          requireValid(Number.isSafeInteger(expires) && expires > now() && expires <= slot.expires);
+          if (slot.identity && vm.info.status === "running") {
+            requireValid(slot.identity === identity && expires === slot.expires, "unauthorized_operation");
+            return { sandbox_id: id, state: "running" };
+          }
+          const revoked = slot.identity ? [...(slot.revoked ?? []), slot.identity] : slot.revoked;
+          requireValid(!revoked.includes(identity), "unauthorized_operation");
+          const deadline = AbortSignal.any([bounded, AbortSignal.timeout(expires - now())]);
+          if (slot.identity) save({ ...slot, identity: null, binding: null, revoked });
+          await wake(vm, deadline);
+          deadline.throwIfAborted();
+          save({ ...slot, binding: null, identity, revoked, expires });
           return { sandbox_id: id, state: "running" };
         }
-        requireValid(vm.info.status === "running", "sandbox_stopped");
+        requireValid(slot.identity && vm.info.status === "running", "sandbox_stopped");
+        if (p.identity !== undefined)
+          requireValid(identityDigest(p.identity) === slot.identity, "unauthorized_operation");
         return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory) };
       } finally { active.delete(id); }
     });
