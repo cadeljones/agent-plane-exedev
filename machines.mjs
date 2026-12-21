@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 const helper = readFileSync(new URL("./guest.py", import.meta.url));
 const relay = readFileSync(new URL("./egress.py", import.meta.url));
 const services = readFileSync(new URL("./services.py", import.meta.url));
+const preview = readFileSync(new URL("./preview.py", import.meta.url));
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 export function requireValid(ok, code = "invalid_parameters") {
@@ -55,7 +56,11 @@ async function ssh(vm, command, signal) {
 
 export async function startSupervisor(vm, expires, memory, signal, restore = false) {
   await vm.writeFile("ap-services.py", services, { signal, mode: 0o600 });
+  await vm.writeFile("ap-preview.py", preview, { signal, mode: 0o600 });
   await ssh(vm, `set -eu
+sudo -n install -d -m 700 -o exedev /run/ap-preview
+sudo -n install -m 555 ap-preview.py /opt/ap-preview.py
+rm ap-preview.py
 sudo -n install -m 555 ap-services.py /usr/local/bin/ap-services
 rm ap-services.py
 sudo -n install -d -m 700 -o nobody /workspace/home /workspace/.ap-services /run/ap-services

@@ -5,11 +5,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { configureNetwork, initialize, placement, requireValid, run, startSupervisor, suspend, wake } from "./machines.mjs";
 import { resolveImage } from "./images.mjs";
 import { source } from "./source.mjs";
+import { previews } from "./preview.mjs";
 
 const tag = "ap-native-worker";
 export const computeOperations = Object.freeze(["create", "terminate", "state",
   "exec_bounded", "read_file", "write_file", "suspend", "wake", "snapshot", "egress_policy"]);
-const operations = new Set([...computeOperations, "prepare_image", "place_harness"]);
+const operations = new Set([...computeOperations, "prepare_image", "place_harness", "preview_tunnel"]);
 
 function identityDigest(value) {
   requireValid(typeof value === "string" && value.trim() && value.length <= 1024 && !value.includes("\0"));
@@ -41,7 +42,10 @@ export function provider(api, env, now = Date.now) {
       throw err;
     }
   }
-  const advertised = env.AP_OCI_REPOSITORY ? [...computeOperations, "prepare_image"] : computeOperations;
+  const tunnels = previews(env);
+  const advertised = [...computeOperations];
+  if (env.AP_OCI_REPOSITORY) advertised.push("prepare_image");
+  if (tunnels) advertised.push("preview_tunnel");
   const path = id => join(dir, `${id}.json`);
   for (const name of readdirSync(dir).filter(n => n.endsWith(".json"))) {
     const slot = JSON.parse(readFileSync(join(dir, name)));
@@ -69,6 +73,7 @@ export function provider(api, env, now = Date.now) {
     return vm;
   }
   async function retire(id) {
+    tunnels?.close(id);
     const old = slots.get(id);
     const slot = { ...old, id, retired: old?.retired ?? now() + 3660000 };
     save(slot);
@@ -136,6 +141,7 @@ export function provider(api, env, now = Date.now) {
     }
     requireValid([...slots.values()].filter(s => s.name && !s.retired && !s.snapshot).length < capacity, "capacity_exhausted");
     const slot = { id, binding, expires: plan.expires, harness: plan.harness, memory: plan.memory_mib,
+      session: p.session_id,
       identity: identityDigest(p.identity ?? id),
       scope: p.project != null || p.compartment != null ? scope(p) : undefined,
       name: `ap-${randomBytes(9).toString("hex")}`, marker: parent?.marker ?? randomBytes(16).toString("hex") };
@@ -254,6 +260,7 @@ export function provider(api, env, now = Date.now) {
         requireValid(slot?.ready && !slot.harness && !slot.retired && slot.expires > now(),
           "unauthorized_operation");
         const bounded = AbortSignal.any([cancel, AbortSignal.timeout(slot.expires - now())]);
+        if (["snapshot", "suspend"].includes(p.operation)) tunnels?.close(id);
         if (p.operation === "snapshot") {
           requireValid(slot.identity, "sandbox_stopped");
           return await snapshot(slot, p, bounded);
@@ -292,6 +299,11 @@ export function provider(api, env, now = Date.now) {
         requireValid(slot.identity && vm.info.status === "running", "sandbox_stopped");
         if (p.identity !== undefined)
           requireValid(identityDigest(p.identity) === slot.identity, "unauthorized_operation");
+        if (p.operation === "preview_tunnel") {
+          requireValid(tunnels, "unsupported_operation");
+          await tunnels.open(vm, slot, p, bounded);
+          return { connected: true };
+        }
         if (p.operation === "egress_policy") {
           // A failed restriction must not leave the previous relay available.
           if (slot.network) {

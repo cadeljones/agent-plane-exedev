@@ -27,7 +27,7 @@ PROVISIONER_URL=http://127.0.0.1:39010 node admin.mjs enroll < /path/to/provisio
 
 Use the actual loopback address or HTTPS URL. `node admin.mjs descriptor`
 prints the stock registration without making a request. Both commands accept
-`--snapshots`, `--images` and `--offline` (omit HTTPS egress). The default
+`--snapshots`, `--images`, `--previews` and `--offline` (omit HTTPS egress). The default
 is sandbox-only, without signed snapshots. `node admin.mjs retire snap-…`
 permanently removes a retained disk; only retire snapshots no longer in use.
 
@@ -119,6 +119,25 @@ are in `/workspace/.ap-services/NAME.log`. The supervisor restores enabled
 services after wake. It needs Python 3 with PyYAML for YAML files. Use no
 secrets in declarations, which are stored on disk. Stock Agent Plane does
 not automatically issue the start command for plugin services.
+
+## Optional signed previews
+
+Use `AP_PREVIEW_DIR` pointing at a private directory with the broker
+Ed25519 public key (`lease.pub`), gateway CA (`ca.pem`) and pinned runtime
+credentials (`client.pem`, `client.key`). Set `AP_PREVIEW_TUNNEL_ADDR` to
+`unix:///absolute/socket` or `tcp://host:port`. The gateway must identify
+as `preview.internal` and use host ID `exedev`. Restart and enroll with
+`--previews`. The provider initiates the reverse mTLS connection and
+relays authorized HTTP/2 streams into loopback in the workspace namespace.
+There is no public worker port. Expired pulses, suspend and teardown close
+the route. A disconnected route requires a new registration.
+
+The `create` request must include `project`, `compartment`, `session_id`.
+`preview_tunnel` requires `sandbox_id`, `port` and `preview_grant` (the
+compact signed preview lease). The stock 7dd95d0 provisioner still sends
+`POST /v1/previews` to its runtime. Normal automatic registration requires
+the corresponding provisioner dispatch change. Tested directly with the
+Agent Plane Go tunnel registry and a live guest HTTP server.
 
 ## Network access
 
