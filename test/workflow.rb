@@ -3,6 +3,52 @@ abort unless ENV["AP_EXE_LIVE"] == "1" && ENV["RAILS_ENV"] == "test"
 require "integration/sandbox_mcp_test"
 
 class SandboxMcpTest
+  include SignedLeaseFixture
+
+  test "exe workflow signed workspace resume clones paused disk and runs repository hooks" do
+    configure("/tmp/unused-runtime")
+    surface = ComputeSurface.from_h(JSON.parse(File.read("/native/surface.json")))
+    ComputeSurfaceRegistry.configure!([surface])
+    adapter = ComputeSurfaceAdapter.new(surface)
+    ids = [SecureRandom.hex(16), SecureRandom.hex(16)]
+    session = SecureRandom.hex(16)
+    headers = {"Authorization" => "Bearer #{BROKER_TOKEN}", "Content-Type" => "application/json"}
+    ids.each_with_index do |id, index|
+      workspace = {"project" => "demo", "compartment" => "personal", "session_id" => session,
+        "id" => ids.first, "resume_from" => index.zero? ? nil : ids.first, "token_sha256" => "a" * 64}
+      data = claims.except("command").merge("sub" => id, "aud" => "exedev", "jti" => SecureRandom.hex(16),
+        "repository" => "demo", "workspace" => workspace, "exp" => Time.now.to_i + 240,
+        "setup_script" => "mkdir .agents && echo 'echo awake >> proof' >.agents/resume")
+      post "/v1/sandboxes", params: JSON.generate(lease: sign(data)), headers: headers
+      assert_response :ok, response.body
+      assert_equal "awake\n" * (index + 1), adapter.invoke!(operation: "read_file",
+        params: {"sandbox_id" => id, "path" => "proof"})["content"]
+      adapter.invoke!(operation: "suspend", params: {"sandbox_id" => id}) if index.zero?
+    end
+  ensure
+    ids&.each { |id| adapter.invoke!(operation: "terminate", params: {"sandbox_id" => id}) }
+  end
+
+  test "exe workflow child inherits unpublished edits but not parent identity" do
+    surface = ComputeSurface.from_h(JSON.parse(File.read("/native/surface.json")))
+    ComputeSurfaceRegistry.configure!([surface])
+    token = issue_token("repository" => "cadeljones/agent-plane-exedev", "runtime" => "exedev",
+      "compute_surfaces" => ["exedev"])
+    tool = lambda do |name, args|
+      response = call_tool(name, args, token: token)
+      refute response["isError"], response["content"].inspect
+      response.fetch("structuredContent")
+    end
+    parent = tool.call("create_sandbox", {"ref" => "main"}).fetch("sandbox_id")
+    assert_equal 0, tool.call("exec", {"sandbox_id" => parent,
+      "command" => "echo edit >README.md; echo extra >note; touch .sandbox-token"})["exit_code"]
+    child = tool.call("create_sandbox", {"command" =>
+      "test ! -e .sandbox-token && grep edit README.md && grep extra note && git rev-parse HEAD && echo child >note",
+      "wait_seconds" => 20})
+    assert_equal "finished", child["status"], ManagedSandbox.last&.output_log
+    assert_equal "extra\n", tool.call("read_file", {"sandbox_id" => parent, "path" => "note"})["content"]
+  end
+
   test "exe workflow authenticated Git services and binary artifacts" do
     surface = ComputeSurface.from_h(JSON.parse(File.read("/native/surface.json")))
     ComputeSurfaceRegistry.configure!([surface])
