@@ -26,6 +26,12 @@ if (process.argv[2] !== "--live")
   throw Error("Pass --live for paid compute and inference");
 const home = process.env.HOME;
 const driver = process.cwd() + "/driver";
+const kind = process.argv[3] ?? "pi";
+const [protocol, route, modelName, terminal] = {
+  pi: ["rpc", "messages", "claude-sonnet-4-6", "agent_end"],
+  codex: ["rpc", "responses", "gpt-6.1-sol", "turn.completed"],
+  claude: ["stream-json", "messages", "claude-sonnet-4-6", "result"],
+}[kind];
 const dir = mkdtempSync("/tmp/ape-");
 const host = "probe",
   project = "example/demo",
@@ -44,8 +50,18 @@ const hostKey = randomBytes(32);
 const api = exedev({
   token: readFileSync(home + "/.config/ap-exedev/exe.token", "utf8").trim(),
 });
+const pin = JSON.parse(readFileSync(process.env.AP_SEED));
 const workers = async () =>
-  (await api.ls()).filter((v) => v.tags.includes("agent-plane-worker"));
+  (await api.ls()).filter(
+    (v) =>
+      v.tags.includes(process.env.AP_WORKER_TAG || "agent-plane-worker") &&
+      !(
+        v.name === pin.name &&
+        v.info.comment === pin.marker &&
+        v.info.createdAt === pin.created &&
+        v.info.status === "paused"
+      ),
+  );
 assert.equal((await workers()).length, 0);
 const enc = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 function grant(typ, sub, fields) {
@@ -70,7 +86,7 @@ function grant(typ, sub, fields) {
       sign(null, Buffer.from(raw), privateKey).toString("base64url"),
   };
 }
-function call(path, body, token = auth) {
+function call(path, body, token = auth, retries = 6) {
   return new Promise((resolve, reject) => {
     const req = request(
       {
@@ -86,9 +102,13 @@ function call(path, body, token = auth) {
         let raw = "";
         res.on("data", (b) => (raw += b));
         res.on("end", () =>
-          res.statusCode === 200
-            ? resolve(JSON.parse(raw))
-            : reject(Error(`${path}: ${res.statusCode}`)),
+          res.statusCode === 503 && !body && retries > 0
+            ? resolve(
+                delay(500).then(() => call(path, body, token, retries - 1)),
+              )
+            : res.statusCode === 200
+              ? resolve(JSON.parse(raw))
+              : reject(Error(`${path}: ${res.statusCode}`)),
         );
       },
     );
@@ -99,7 +119,7 @@ function call(path, body, token = auth) {
 let turns = 0;
 const gateway = createServer(async (req, res) => {
   try {
-    assert.equal(req.url, `/v1/harnesses/${harness}/chat/completions`);
+    assert.equal(req.url, `/v1/harnesses/${harness}/${route}`);
     let body = "";
     req.setEncoding("utf8");
     for await (const chunk of req) body += chunk;
@@ -108,30 +128,35 @@ const gateway = createServer(async (req, res) => {
       .split(".");
     assert.equal(version, "v1");
     const { model: name } = JSON.parse(body);
-    assert.equal(name, "gpt-4.1-mini");
+    assert.equal(name, modelName);
     assert.equal(
       proof,
       createHmac("sha256", model)
         .update(
-          `ap-model-request-v1\n${harness}\nchat/completions\n${name}\n${time}\n${nonce}`,
+          `ap-model-request-v1\n${harness}\n${route}\n${name}\n${time}\n${nonce}`,
         )
         .digest("hex"),
     );
     assert.ok(++turns <= 6);
-    const response = await fetch(
-      "https://llm.int.exe.xyz/v1/chat/completions",
-      {
-        method: "POST",
-        body,
-        headers: { "content-type": "application/json" },
-        signal: AbortSignal.timeout(30000),
+    const response = await fetch(`https://llm.int.exe.xyz/v1/${route}`, {
+      method: "POST",
+      body,
+      headers: {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
       },
-    );
+      signal: AbortSignal.timeout(30000),
+    });
     console.log("Model request", turns, response.status);
+    if (!response.ok) {
+      const detail = await response.clone().json().catch(() => ({}));
+      console.log("Upstream rejection", detail.error?.type, detail.error?.param);
+    }
     res.writeHead(response.status, {
       "content-type": response.headers.get("content-type"),
     });
-    res.end(await response.text());
+    for await (const part of response.body) res.write(part);
+    res.end();
   } catch (e) {
     console.error("Model exchange failed", e.name);
     res.writeHead(502);
@@ -166,10 +191,14 @@ writeFileSync(
 );
 writeFileSync(dir + "/harnesses/host.key", hostKey.toString("hex"));
 writeFileSync(dir + "/provisioner.token", auth);
-const runtime = spawn(home + "/agent-plane/target/debug/ap-runtime", [dir], {
-  stdio: "inherit",
-  detached: true,
-});
+const runtime = spawn(
+  process.env.AP_RUNTIME || home + "/agent-plane/target/debug/ap-runtime",
+  [dir],
+  {
+    stdio: "inherit",
+    detached: true,
+  },
+);
 async function ready(path) {
   for (let i = 0; i < 65; i++) {
     const r = await call(path);
@@ -212,6 +241,7 @@ try {
   cipher.setAAD(Buffer.from(`ap-harness-v1:${host}:${harness}`));
   const identity = {
     generation: 1,
+    ...(kind === "pi" ? { thinking_level: "off" } : {}),
     pane_token: pane,
     model_token: model,
     workspace_token: workspace,
@@ -230,9 +260,9 @@ try {
       session_id: session,
       project,
       compartment,
-      harness: "pi",
-      interface: "rpc",
-      model_id: "gpt-4.1-mini",
+      harness: kind,
+      interface: protocol,
+      model_id: modelName,
       sandbox_id: sandbox,
       cpus: 1,
       memory_mib: 1536,
@@ -243,15 +273,17 @@ try {
   const machines = await workers();
   assert.equal(machines.length, 2);
   console.log(
-    "PASS signed Pi harness and separate VMs",
+    `PASS signed ${kind} harness and separate VMs`,
     machines.map((v) => v.name),
   );
+  const message =
+    "Use the remote sandbox bash tool to run `cat challenge > answer && cat answer` and report the value.";
   let input = Buffer.from(
-    JSON.stringify({
-      type: "prompt",
-      message:
-        "Use the bash tool to run `cat challenge > answer && cat answer` and report the value.",
-    }) + "\n",
+    JSON.stringify(
+      kind === "claude"
+        ? { type: "user", message: { role: "user", content: message } }
+        : { type: "prompt", message, prompt: message },
+    ) + "\n",
   ).toString("base64url");
   let offset = 0,
     text = "";
@@ -264,7 +296,12 @@ try {
     input = "";
     offset = frame.offset;
     text += Buffer.from(frame.data, "base64url").toString();
-    if (text.includes('"type":"agent_end"') || frame.closed) break;
+    if (
+      text.includes(`"type":"${terminal}"`) ||
+      text.includes('"type":"turn.failed"') ||
+      frame.closed
+    )
+      break;
   }
   console.log(
     "Pane events",
@@ -283,13 +320,36 @@ try {
   );
   assert.ok(
     text.includes(challenge) &&
-      text.includes('"type":"agent_end"') &&
+      text.includes(`"type":"${terminal}"`) &&
       turns >= 2,
   );
   assert.equal((await tool("cat answer")).stdout, challenge);
   console.log(
-    "PASS live inference, pane RPC, remote tool call and independent file verification",
+    "PASS live inference, pane stream, remote tool call and independent file verification",
   );
+  await call(
+    `harnesses/${harness}/suspend`,
+    grant("ap-harness-suspend+jwt", harness),
+  );
+  // The external guest may use up to 30 seconds to transfer the last
+  // checkpoint. Placement cleanup happens before publication of the result.
+  const suspendDeadline = Date.now() + 45000;
+  for (;;) {
+    const status = (await call(`harnesses/${harness}`)).status;
+    if (status === "suspended") break;
+    assert.ok(
+      Date.now() < suspendDeadline && status === "running",
+      `Unexpected harness status: ${status}`,
+    );
+    await delay(500);
+  }
+  const sessions = `${dir}/sessions/${session}/data`;
+  assert.ok(
+    readdirSync(sessions, { recursive: true }).some(
+      (name) => !name.endsWith(".lock"),
+    ),
+  );
+  console.log("PASS suspended harness and persisted session files");
   async function suspend(key) {
     await call(`sandboxes/${key}/suspend`, grant("ap-suspend+jwt", key));
     for (let n = 0; n < 30; n++) {
