@@ -1,114 +1,38 @@
 #!/usr/bin/env node
-// Agent Plane launches this single executable with a clean environment per RPC.
-// No provider credential, broker key or SDK is installed in the provisioner.
-const net = require("node:net");
-const mandatory = [
-  "create",
-  "state",
-  "exec_bounded",
-  "read_file",
-  "write_file",
-  "terminate",
-];
-const surface = "exedev";
-const optional = ["place_harness"];
-const socketPath = "/run/ap-native/provider.sock";
-
-function error(reason_code, message, corrective_action, code = -32000) {
-  return {
-    error: { code, message, data: { reason_code, message, corrective_action } },
-  };
-}
-
-async function forward(params) {
-  const socket = net.createConnection(socketPath);
-  socket.setTimeout(params.operation === "exec_bounded" ? 615000 : 120000,
-    () => socket.destroy(new Error("timeout")));
-  try {
-    socket.write(JSON.stringify(params) + "\n");
-    let text = "";
-    socket.setEncoding("utf8");
-    for await (const chunk of socket) {
-      text += chunk;
-      if (text.length > 4 * 1024 * 1024) throw new Error("response too large");
-    }
-    return JSON.parse(text);
-  } finally {
-    socket.destroy();
-  }
-}
-
-async function handle({ jsonrpc, method, params, id }) {
-  if (
-    jsonrpc !== "2.0" ||
-    !["string", "number"].includes(typeof id) ||
-    typeof method !== "string" ||
-    !method.startsWith("surface.") ||
-    process.env.AP_SURFACE_ID !== surface ||
-    (params?.surface_id !== surface &&
-      !(method === "surface.capabilities" && params?.surface_id === undefined))
-  ) {
-    return error(
-      "invalid_parameters",
-      "Invalid request or surface.",
-      "Use the exedev surface.",
-      -32600,
-    );
-  }
-  const operation = method.slice(8);
-  if (operation === "capabilities")
-    return { result: { mandatory, optional, operations: [...mandatory, ...optional] } };
-  if (![...mandatory,...optional].includes(operation)) {
-    return error(
-      "unsupported_operation",
-      "Unsupported operation.",
-      "Check surface.capabilities.",
-      -32601,
-    );
-  }
-  if (
-    params.operation !== operation ||
-    "sealed_operation_credential" in params || "runtime_control" in params
-  ) {
-    return error(
-      "unauthorized_operation",
-      "Invalid operation or credential mode.",
-      "Use the dedicated private provider socket; broker envelopes are not supported.",
-    );
-  }
-  return forward(params);
-}
+// Compatibility transport for the executable-only CLI verifier.
+const { createConnection } = require("node:net");
 
 async function main() {
-  let id = null,
-    response;
+  let id = null;
+  let socket;
   try {
     let text = "";
     process.stdin.setEncoding("utf8");
-    for await (const chunk of process.stdin) {
-      text += chunk;
-      if (text.length > 1048576) throw new Error("oversize");
+    for await (const part of process.stdin) {
+      text += part;
+      if (Buffer.byteLength(text) > 1048576) throw Error();
     }
     const request = JSON.parse(text);
-    if (["string", "number"].includes(typeof request?.id)) id = request.id;
-    response = await handle(request);
-  } catch (err) {
-    response =
-      err instanceof SyntaxError
-        ? error(
-            "invalid_parameters",
-            "Invalid JSON.",
-            "Send one JSON-RPC request.",
-            -32700,
-          )
-        : error(
-            "upstream_unavailable",
-            "Private provider unavailable.",
-            "Check the socket and reconcile inventory before retrying.",
-          );
+    id = request.id;
+    if (process.env.AP_SURFACE_ID !== "exedev") throw Error();
+    socket = createConnection("/run/ap-native/provider.sock");
+    socket.setTimeout(620000, () => socket.destroy(Error()));
+    socket.write(JSON.stringify(request) + "\n");
+    socket.setEncoding("utf8");
+    let reply = "";
+    for await (const part of socket) {
+      reply += part;
+      if (reply.length > 4194304) throw Error();
+    }
+    return JSON.parse(reply);
+  } catch {
+    const message = "Compute surface unavailable";
+    return { jsonrpc: "2.0", id, error: { code: -32000, message, data: {
+      reason_code: "plugin_transport_error", message,
+      corrective_action: "Check the exedev surface ID and provider socket.",
+    } } };
+  } finally {
+    socket?.destroy();
   }
-  process.stdout.write(
-    JSON.stringify({ jsonrpc: "2.0", id, ...response }) + "\n",
-  );
 }
-main();
+main().then(response => process.stdout.write(JSON.stringify(response) + "\n"));

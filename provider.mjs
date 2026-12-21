@@ -1,11 +1,12 @@
 import { randomBytes, createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { initialize, placement, requireValid, run } from "./machines.mjs";
+import { initialize, placement, requireValid, run, wake } from "./machines.mjs";
 
 const tag = "ap-native-worker";
-const operations = new Set(["create", "place_harness", "terminate", "state",
-  "exec_bounded", "read_file", "write_file"]);
+export const computeOperations = Object.freeze(["create", "terminate", "state",
+  "exec_bounded", "read_file", "write_file", "suspend", "wake"]);
+const operations = new Set([...computeOperations, "place_harness"]);
 
 export function provider(api, env, now = Date.now) {
   const dir = env.STATE_DIRECTORY;
@@ -69,6 +70,7 @@ export function provider(api, env, now = Date.now) {
     const plan = placement(p, env, now());
     requireValid([...slots.values()].filter(s => s.name && !s.retired).length < capacity, "capacity_exhausted");
     const slot = { id, binding, expires: plan.expires, harness: plan.harness, memory: plan.memory_mib,
+      identity: createHash("sha256").update(p.identity ?? id).digest("hex"),
       name: `ap-${randomBytes(9).toString("hex")}`, marker: randomBytes(16).toString("hex") };
     save(slot);
     signal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, plan.expires - now()))]);
@@ -86,7 +88,8 @@ export function provider(api, env, now = Date.now) {
       await initialize(vm, plan, signal);
       signal.throwIfAborted();
       slot.result = plan.harness ? { harness_id: id, status: "starting" } :
-        { sandbox_id: id, state: "running", runtime: "exedev", resources: p.resources };
+        { sandbox_id: id, state: "running", runtime: p.runtime ?? "exedev",
+          resources: { cpus: plan.cpus, memory_mib: plan.memory_mib } };
       save({ ...slot, ready: true });
       return slot.result;
     } catch (error) {
@@ -122,6 +125,22 @@ export function provider(api, env, now = Date.now) {
         const bounded = AbortSignal.any([cancel, AbortSignal.timeout(slot.expires - now())]);
         const vm = await locate(slot, bounded);
         requireValid(vm, "sandbox_missing");
+        if (p.operation === "suspend") {
+          if (vm.info.status !== "paused") await vm.pause({ signal: bounded });
+          requireValid((await locate(slot, bounded))?.info.status === "paused", "suspend_pending");
+          return { sandbox_id: id, state: "stopped" };
+        }
+        if (p.operation === "wake") {
+          requireValid(typeof p.identity === "string" &&
+            createHash("sha256").update(p.identity).digest("hex") === slot.identity,
+          "unauthorized_operation");
+          const expires = p.expires_at === undefined ? slot.expires : p.expires_at * 1000;
+          requireValid(Number.isSafeInteger(expires) && expires > now() && expires <= now() + 3600000);
+          await wake(vm, AbortSignal.any([bounded, AbortSignal.timeout(expires - now())]));
+          save({ ...slot, expires });
+          return { sandbox_id: id, state: "running" };
+        }
+        requireValid(vm.info.status === "running", "sandbox_stopped");
         return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory) };
       } finally { active.delete(id); }
     });

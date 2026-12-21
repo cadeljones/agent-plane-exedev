@@ -2,7 +2,33 @@ import { createServer } from "node:net";
 import { chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { exedev } from "@exedev/sdk";
-import { provider } from "./provider.mjs";
+import { provider, computeOperations } from "./provider.mjs";
+
+function failure(id, reason_code, code = -32000) {
+  const message = "exe.dev operation failed";
+  return { jsonrpc: "2.0", id, error: { code, message, data: {
+    reason_code, message, corrective_action: "Check surface configuration and worker inventory.",
+  } } };
+}
+
+export async function dispatch(backend, request, signal) {
+  const { jsonrpc, id, method, params } = request ?? {};
+  if (jsonrpc !== "2.0" || !["number", "string"].includes(typeof id) ||
+      typeof method !== "string") return failure(null, "invalid_request", -32600);
+  if (method === "surface.capabilities" && (!params?.surface_id || params.surface_id === "exedev"))
+    return { jsonrpc, id, result: { operations: computeOperations } };
+  const op = method.slice("surface.".length);
+  if (!method.startsWith("surface.") || !computeOperations.includes(op))
+    return failure(id, "unsupported_operation", -32601);
+  if (params?.operation !== op || params.surface_id !== "exedev" ||
+      "harness_id" in params || "runtime_control" in params || "sealed_operation_credential" in params)
+    return failure(id, "unauthorized_operation");
+  try {
+    return { jsonrpc, id, result: await backend.request(params, signal) };
+  } catch (err) {
+    return failure(id, err.reason ?? "surface_unreachable");
+  }
+}
 
 export function listen(backend, path) {
   const server = createServer(socket => {
@@ -14,18 +40,15 @@ export function listen(backend, path) {
     let input = "";
     socket.on("data", async function receive(chunk) {
       input += chunk;
-      if (input.length > 1048576) return socket.destroy();
+      if (Buffer.byteLength(input) > 1048576) return socket.destroy();
       if (!input.includes("\n")) return;
       socket.off("data", receive);
       socket.setTimeout(0);
       try {
-        const result = await backend.request(JSON.parse(input), controller.signal);
-        socket.end(JSON.stringify({ result }));
-      } catch (err) {
-        const reason_code = err.reason ?? "surface_unreachable";
-        const message = "exe.dev operation failed";
-        socket.end(JSON.stringify({ error: { code: -32000, message,
-          data: { reason_code, message, corrective_action: "Check surface configuration and worker inventory." } } }));
+        const response = await dispatch(backend, JSON.parse(input), controller.signal);
+        socket.end(JSON.stringify(response) + "\n");
+      } catch {
+        socket.end(JSON.stringify(failure(null, "invalid_parameters", -32700)) + "\n");
       }
     });
   });

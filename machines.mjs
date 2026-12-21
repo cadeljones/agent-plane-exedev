@@ -21,7 +21,7 @@ export function placement(p, env, now) {
     Number.isInteger(memory_mib) && memory_mib >= 512 && memory_mib <= 8192);
   const plan = { harness, cpus, memory_mib, expires: expires * 1000 };
   if (!harness) {
-    requireValid(!p.runtime || p.runtime === "exedev");
+    requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
     requireValid(!p.snapshot_id && !p.image_id && !p.network, "unsupported_operation");
     if (p.repository) {
       requireValid(typeof p.repository === "string" && repository.test(p.repository));
@@ -81,6 +81,16 @@ sudo -n install -d -m 700 -o nobody /workspace/repo
 sudo -n ip netns add ap
 sudo -n ip -n ap link set lo up
 ${plan.source ? "sudo -n ip netns exec ap runuser -u nobody -- tar xzf - -C /workspace/repo < source.tar.gz" : ""}`, signal);
+}
+
+export async function wake(vm, signal) {
+  if (vm.info.status === "paused")
+    await vm.resume({ signal, waitUntil: "ssh", timeoutMs: 60000 });
+  await ssh(vm, `set -eu
+test -e /run/netns/ap || sudo -n ip netns add ap
+sudo -n ip -n ap link set lo up
+test -z "$(sudo -n ip -n ap route show)"
+test -x /opt/ap-helper.py`, signal);
 }
 
 export async function run(vm, p, expires, signal, memory) {
