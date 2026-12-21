@@ -73,6 +73,14 @@ Observed on the `agent-plane` VM with this revision:
 
 ## One live test
 
+**Verified 2026-12-21** against exe.dev with the stock `aaa4052` provisioner
+in a disposable container. The guest hostname matched the new standalone VM
+`ap-c9256b31eca666b3bfdf`. All six explicit operations passed, including the
+file round trip, timeout, truncation and repeated termination. A separate
+SDK inventory request found zero tagged workers and no remaining test VM.
+The local reservation was cleared. Both signed launch probes still returned
+`502 runtime_unavailable`; no model or AI session was used.
+
 On `agent-plane` the repo is `~/agent-plane-exedev`, with Node available at
 `bin/node`. Install the included systemd user unit and reload user systemd.
 From an authenticated **client** terminal, send a fresh dedicated token over
