@@ -66,6 +66,9 @@ def execute(args):
                     available = limit - len(stream) if workload else limit
                     truncated |= len(block) > available
                     stream.extend(block[:available])
+                    if args.get("progress") and available:
+                        chunk = base64.b64encode(block[:available]).decode("ascii")
+                        print(json.dumps([key.data, chunk]), flush=True)
                     if not workload:
                         limit = max(0, limit - len(block))
         except subprocess.TimeoutExpired:

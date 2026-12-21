@@ -166,7 +166,7 @@ ${check}`, signal);
   await vm.egress(network.mode === "none" ? "integrations" : "all", { signal });
 }
 
-export async function run(vm, p, expires, signal, memory, network) {
+export async function run(vm, p, expires, signal, memory, network, progress) {
   const args = { operation: p.operation };
   if (p.operation === "exec_bounded") {
     const { command, timeout_ms = 5000, max_output_bytes = 32768 } = p;
@@ -178,6 +178,7 @@ export async function run(vm, p, expires, signal, memory, network) {
     requireValid(Number.isFinite(deadline_ms) && deadline_ms > Date.now());
     Object.assign(args, { command, timeout_ms: Math.min(timeout_ms, 600000),
       deadline_ms, max_output_bytes });
+    if (progress) args.progress = true;
   } else {
     requireValid(["read_file", "write_file"].includes(p.operation) &&
       typeof p.path === "string" && !p.path.includes("\0"));
@@ -194,10 +195,27 @@ export async function run(vm, p, expires, signal, memory, network) {
   const launch = network && p.operation === "exec_bounded" ? relayCommand("run", network) :
     "/usr/sbin/ip netns exec ap runuser -u nobody -- python3 -I /opt/ap-helper.py";
   await vm.writeFile(file, JSON.stringify(args), { signal, mode: 0o600 });
-  const text = await ssh(vm, `trap 'rm -f ${file}' EXIT
+  const script = `trap 'rm -f ${file}' EXIT
 sudo -n systemd-run --quiet --collect --pipe --wait --slice=apwork.slice -p MemoryMax=${memory}M -p MemorySwapMax=0 \
   -p KillMode=control-group -p RuntimeMaxSec=${Math.max(1, Math.ceil((expires-Date.now())/1000))} \
-  ${launch} < ${file}`, signal);
+  ${launch} < ${file}`;
+  let text;
+  if (!progress) text = await ssh(vm, script, signal);
+  else {
+    let buffer = "";
+    const response = await vm.ssh(script, {signal, capture: false, onStdout(chunk) {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      requireValid(buffer.length <= 4 * 1024 * 1024);
+      for (const line of lines) {
+        if (!line) continue;
+        if (line.startsWith("[")) progress(Buffer.from(JSON.parse(line)[1], "base64"));
+        else text = line;
+      }
+    }});
+    requireValid(response.exitCode === 0 && text, "guest_operation_failed");
+  }
   const result = JSON.parse(text);
   if (result.timed_out) result.exit_code = 124;
   return result;

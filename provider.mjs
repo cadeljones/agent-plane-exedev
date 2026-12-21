@@ -32,6 +32,7 @@ export function provider(api, env, now = Date.now) {
   const slots = new Map();
   const locks = new Map();
   const active = new Map();
+  const logs = new Map();
   function preparationPath(image) {
     return join(dir, "prepared", createHash("sha256").update(image).digest("hex"));
   }
@@ -222,6 +223,10 @@ export function provider(api, env, now = Date.now) {
     const signal = AbortSignal.any([disconnected, AbortSignal.timeout(timeout)]);
     if (p.operation === "state") {
       const current = slots.get(id);
+      if (p.include_log === true && logs.has(id) && current?.identity && current.expires > now()) {
+        const log = logs.get(id);
+        return {sandbox_id: id, state: "running", output: log.data.toString("utf8", 0, log.length)};
+      }
       const vm = current?.snapshot ? null : await locate(current, signal);
       return { sandbox_id: id, state: !vm ? "missing" :
         !current.identity || vm.info.status === "paused" ? "stopped" : "running" };
@@ -334,8 +339,14 @@ export function provider(api, env, now = Date.now) {
           save({ ...slot, network: p.network.mode === "none" ? null : p.network });
           return { sandbox_id: id, applied: true };
         }
-        return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory, slot.network) };
-      } finally { active.delete(id); }
+        let progress;
+        if (p.operation === "exec_bounded" && p.progress === true) {
+          const log = {data: Buffer.alloc(524288), length: 0};
+          logs.set(id, log);
+          progress = data => { log.length += data.copy(log.data, log.length); };
+        }
+        return { sandbox_id: id, ...await run(vm, p, slot.expires, bounded, slot.memory, slot.network, progress) };
+      } finally { active.delete(id); logs.delete(id); }
     });
   }
   async function sweep() {
