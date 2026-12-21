@@ -67,6 +67,22 @@ test("reject an untrusted callback before provisioning", async t => {
   assert.equal(machines.size, 0);
 });
 
+test("terminate waits for delayed deletion visibility without issuing duplicate deletes", async t => {
+  const { start, machines, sandbox } = fixture(t);
+  const service = start();
+  await service.request(sandbox);
+  const [vm] = machines.values();
+  let calls = 0;
+  vm.rm = async () => {
+    calls++;
+    setTimeout(() => machines.delete(vm.name), 50);
+  };
+  const reply = await service.request({ ...sandbox, operation: "terminate" });
+  assert.equal(reply.state, "missing");
+  assert.equal(machines.size, 0);
+  assert.equal(calls, 1);
+});
+
 test("timeout is not a successful command; replacement VM is never deleted", async t => {
   const { start, machines, sandbox } = fixture(t);
   const service = start();
