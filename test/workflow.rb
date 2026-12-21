@@ -5,6 +5,21 @@ require "integration/sandbox_mcp_test"
 class SandboxMcpTest
   include SignedLeaseFixture
 
+  test "exe workflow live logs arrive before completion" do
+    surface = ComputeSurface.from_h(JSON.parse(File.read("/native/surface.json")))
+    ComputeSurfaceRegistry.configure!([surface])
+    token = issue_token("repository" => "cadeljones/agent-plane-exedev", "runtime" => "exedev",
+      "compute_surfaces" => ["exedev"])
+    sb = call_tool("create_sandbox", {"command" => "echo READY; sleep 8; echo done"}, token: token).fetch("structuredContent")
+    args = {"sandbox_id" => sb.fetch("sandbox_id"), "until" => "READY", "timeout_seconds" => 6}
+    logs = call_tool("sandbox_logs", args, token: token).fetch("structuredContent")
+    assert logs["matched"]
+    assert_equal "running", logs["status"]
+    assert_equal "READY\n", logs["output"]
+    wait = call_tool("wait_sandbox", {"sandbox_ids" => [sb["sandbox_id"]], "timeout_seconds" => 20}, token: token)
+    assert_equal "finished", wait["structuredContent"]["sandboxes"].first["status"]
+  end
+
   test "exe workflow signed workspace resume clones paused disk and runs repository hooks" do
     configure("/tmp/unused-runtime")
     surface = ComputeSurface.from_h(JSON.parse(File.read("/native/surface.json")))
@@ -15,12 +30,15 @@ class SandboxMcpTest
     headers = {"Authorization" => "Bearer #{BROKER_TOKEN}", "Content-Type" => "application/json"}
     ids.each_with_index do |id, index|
       workspace = {"project" => "demo", "compartment" => "personal", "session_id" => session,
+        "git" => {"author" => {"name" => "Test Author", "email" => "author@example.org"}},
         "id" => ids.first, "resume_from" => index.zero? ? nil : ids.first, "token_sha256" => "a" * 64}
       data = claims.except("command").merge("sub" => id, "aud" => "exedev", "jti" => SecureRandom.hex(16),
         "repository" => "demo", "workspace" => workspace, "exp" => Time.now.to_i + 240,
         "setup_script" => "mkdir .agents && echo 'echo awake >> proof' >.agents/resume")
       post "/v1/sandboxes", params: JSON.generate(lease: sign(data)), headers: headers
       assert_response :ok, response.body
+      assert_equal "Test Author <author@example.org>", adapter.invoke!(operation: "exec_bounded",
+        params: {"sandbox_id" => id, "command" => ["sh", "-c", 'printf "%s <%s>" "$GIT_AUTHOR_NAME" "$GIT_COMMITTER_EMAIL"']})["stdout"]
       assert_equal "awake\n" * (index + 1), adapter.invoke!(operation: "read_file",
         params: {"sandbox_id" => id, "path" => "proof"})["content"]
       adapter.invoke!(operation: "suspend", params: {"sandbox_id" => id}) if index.zero?
