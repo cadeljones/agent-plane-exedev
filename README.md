@@ -49,6 +49,16 @@ a requested ref. With `AP_SCRATCH_DIR` set to the provisioner's trusted
 scratch Git directory, explicit `refs/scratch/...` checkouts require the
 caller to supply the authorized `session_id`. Stock MCP does not send it.
 
+For same-session children, `create` accepts `scratch_from` (a running
+parent sandbox ID). The provider transfers a fresh working-tree snapshot
+including unpublished edits, applying `.gitignore` and excluding workspace
+identity files and Git history. This is a file handoff, not a disk clone.
+`resume_from` instead clones a suspended workspace disk into a new lease.
+Both require matching session, project, compartment, runtime and repository
+and a still-valid parent lease. The parent remains independent and still
+counts against worker capacity. Neither field can be combined with `image_id`
+or `snapshot_id`. Automatic handoff requires provisioner support.
+
 ## Manual installation and verification
 
 Tested with Agent Plane `ad88255`. The provisioner sends v1 JSON-RPC directly

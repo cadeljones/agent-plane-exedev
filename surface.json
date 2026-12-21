@@ -9,6 +9,7 @@
   "max_memory_mib": 8192,
   "metadata": {
     "workspace_hooks": true,
+    "scratch_from": true,
     "service_command": "/usr/local/bin/ap-services",
     "binary_reads": true
   },

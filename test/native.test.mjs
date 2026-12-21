@@ -6,6 +6,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provider } from "../provider.mjs";
 
+test("workspace handoff requires the same session, project, repository and state", async t => {
+  const { start, sandbox, machines } = fixture(t);
+  const backend = start();
+  const parent = { ...sandbox, session_id: "session", project: "demo", compartment: "private" };
+  await backend.request(parent);
+  const child = { ...parent, sandbox_id: "second", resume_from: parent.sandbox_id };
+  await assert.rejects(backend.request(child), /unauthorized/);
+  await backend.request({ ...parent, operation: "suspend" });
+  for (const wrong of [{ session_id: "other" }, { compartment: "other" },
+      { project: "other" }, { repository: "other/repo" }, { session_id: undefined }]) {
+    await assert.rejects(backend.request({ ...child, ...wrong }), /unauthorized/);
+  }
+  assert.equal(machines.size, 1);
+  assert.equal((await backend.request(child)).state, "running");
+  assert.equal(machines.size, 2);
+});
+
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
