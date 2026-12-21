@@ -53,7 +53,7 @@ async def input_loop(proc, master):
         if not file.exists():
             await asyncio.sleep(.02)
             continue
-        channel, text = json.loads(file.read_bytes())
+        channel, text, close = json.loads(file.read_bytes())
         file.unlink()
         index += 1
         if channel == "stop":
@@ -69,7 +69,7 @@ async def input_loop(proc, master):
             if text:
                 target.write(base64.b64decode(text))
                 await target.drain()
-            else:
+            if close or not text:
                 target.close()
 
 

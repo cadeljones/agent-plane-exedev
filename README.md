@@ -180,8 +180,9 @@ paused state, runtime connectivity and gateway socket presence. Enroll
 with `--harnesses` after checking a real model route.
 
 Each harness uses one dedicated clone, separate from any tool workspace.
-Supported launch modes: Pi RPC/TUI, Claude stream-json/TUI, Codex and agy
-RPC/stream-json/TUI. The container uses only loopback and bridged sockets;
+Guest launch modes: Pi RPC/TUI, Claude stream-json/TUI, Codex and agy
+RPC/stream-json/TUI. The `7dd95d0` broker accepts RPC/TUI only for the
+latter two. agy has startup coverage only. The container uses only loopback and bridged sockets;
 host OAuth mounts and direct provider Internet access are not provided.
 Model and MCP authorization is added by the trusted runtime. Tool workspace
 access requires matching session, scope and binding. A normal suspend saves

@@ -26,9 +26,9 @@ docker image inspect ${spec.image} >/dev/null`, {signal});
   requireValid(setup.exitCode === 0, "guest_operation_failed");
   let index = 0, pending = Promise.resolve(), buffer = "", ready = false;
   const streams = new Map();
-  function send(channel, bytes) {
+  function send(channel, bytes, close = false) {
     pending = pending.then(async () => {
-      const record = Buffer.from(JSON.stringify([channel, Buffer.from(bytes).toString("base64")]));
+      const record = Buffer.from(JSON.stringify([channel, Buffer.from(bytes).toString("base64"), close]));
       const path = `/run/ap-host/${index++}`;
       if (record.length < 48000) {
         const result = await vm.ssh(`umask 077; echo ${record.toString("base64")} | base64 -d >${path}.tmp && mv ${path}.tmp ${path}`, { signal });
@@ -43,10 +43,34 @@ docker image inspect ${spec.image} >/dev/null`, {signal});
   function streamFor(channel, kind) {
     if (streams.has(channel)) return streams.get(channel);
     requireValid(streams.size < 16 && spec.sockets.includes(kind) && kind !== "control");
+    // A response can arrive as a dozen HTTP chunks. Batch them with the
+    // half-close so MCP discovery doesn't spend its entire deadline on SSH.
+    let parts = [], size = 0, timer, sending;
+    function flush(close) {
+      clearTimeout(timer);
+      timer = undefined;
+      const body = Buffer.concat(parts, size);
+      parts = [];
+      size = 0;
+      sending = send(channel, body, close);
+      sending.catch(err => stream.destroy(err));
+      return sending;
+    }
     const stream = new Duplex({
       read() {},
-      write(chunk, _, cb) { send(channel, chunk).then(() => cb(), cb); },
-      final(cb) { send(channel, "").then(() => cb(), cb); },
+      write(chunk, _, cb) {
+        parts.push(chunk);
+        size += chunk.length;
+        if (size >= 32768) return flush(false).then(() => cb(), cb);
+        const start = () => {
+          if (!timer && size && !stream.destroyed) timer = setTimeout(() => flush(false), 15);
+        };
+        if (sending) sending.then(start, () => {});
+        else start();
+        cb();
+      },
+      final(cb) { flush(true).then(() => cb(), cb); },
+      destroy(err, cb) { clearTimeout(timer); cb(err); },
     });
     stream.setTimeout = () => stream;
     stream.on("error", () => stream.destroy());
@@ -68,7 +92,11 @@ docker image inspect ${spec.image} >/dev/null`, {signal});
         if (channel === "ready") ready = true;
         else if (channel === "pane") await handlers.output(bytes);
         else if (channel === "exit") await handlers.exit(Number(bytes.toString()));
-        else streamFor(channel, channel.split("-")[0]).push(bytes.length ? bytes : null);
+        else {
+          const stream = streamFor(channel, channel.split("-")[0]);
+          requireValid(stream.readableLength + bytes.length <= 9 * 1024 * 1024);
+          stream.push(bytes.length ? bytes : null);
+        }
       }
       requireValid(buffer.length <= 65536);
     },

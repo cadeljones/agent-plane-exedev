@@ -19,7 +19,7 @@ function call(socketPath, url, body, signal) {
 }
 
 async function bind(session, signal) {
-  let after = "new", pending;
+  let after = session.workspace ?? "new", pending;
   for (let i = 0; i < 120; i++) {
     const response = await call(session.socket, "/workspace", {lease: session.lease, after}, signal);
     const parts = [];
@@ -54,7 +54,7 @@ function endpoint(kind, session, operation, signal) {
     res.setHeader("connection", "close");
     if (kind === "sandbox") {
       check(req.url === "/v1/tools" && req.headers.authorization === `Bearer ${localToken}`);
-      if (!session.workspace && session.demand) {
+      if (session.demand && (!session.workspace || !operation())) {
         session.pending ??= bind(session, signal).finally(() => { session.pending = null; });
         await session.pending;
       }
@@ -78,7 +78,7 @@ function endpoint(kind, session, operation, signal) {
       res.end(JSON.stringify(result));
       return;
     }
-    const response = await call(socket, `/${kind}`, {lease, path: req.url, payload: data.toString("base64"),
+    const response = await call(socket, `/${kind}`, {lease, path: req.url.split("?", 1)[0], payload: data.toString("base64"),
       session: req.headers["mcp-session-id"]}, signal);
     res.statusCode = response.statusCode;
     for (const name of ["content-type", "mcp-session-id"])
@@ -232,7 +232,7 @@ export function harnesses(env, operation) {
       const uid = spec.harness === "claude" ? 65532 : 1000;
       const archive = await vm.ssh(`sudo -n setpriv --reuid=${uid} --regid=${uid} --clear-groups -- tar czf - -C /var/lib/ap-data .`,
         {signal, maxOutputBytes: 32 * 1024 * 1024});
-      check(archive.exitCode === 0 && !archive.stdoutTruncated && archive.stdoutBytes.length < 32 * 1024 * 1024);
+      check(archive.exitCode === 0 && archive.stdoutBytes.length < 32 * 1024 * 1024);
       writeFileSync(path + ".tmp", JSON.stringify({generation, data: Buffer.from(archive.stdoutBytes).toString("base64")}),
         {mode: 0o600, flush: true});
       renameSync(path + ".tmp", path);
