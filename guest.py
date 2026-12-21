@@ -1,5 +1,6 @@
 """Runs inside a disposable exe.dev guest only. Input is encoded data, never shell syntax."""
 import json
+import base64
 import os
 import selectors
 import signal
@@ -116,11 +117,18 @@ def run(args):
     with os.fdopen(fd, "wb" if write else "rb") as file:
         if write:
             file.truncate(0)
-            return {"bytes_written": file.write(args["content"].encode())}
-        content = file.read(65537)
-        if len(content) > 65536:
+            count = file.write(args["content"].encode())
+            return {"bytes_written": count, "bytes": count, "written": True}
+        if args.get("encoding") == "base64":
+            offset = args["offset"]
+            file.seek(offset)
+            data = file.read(512 * 1024)
+            return {"content": base64.b64encode(data).decode("ascii"), "encoding": "base64",
+                    "bytes": len(data), "size": info.st_size, "eof": offset + len(data) >= info.st_size}
+        content = file.read(524289)
+        if len(content) > 524288:
             raise ValueError()
-        return {"content": content.decode("utf8")}
+        return {"content": content.decode("utf8"), "bytes": len(content)}
 
 
 try:

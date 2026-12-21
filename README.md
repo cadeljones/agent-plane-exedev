@@ -98,7 +98,14 @@ locally. The private socket authorizes operations; identity is not a bearer toke
 Stage trusted archives without a leading directory under
 `$STATE_DIRECTORY/sources/OWNER/REPO.tar.gz`. The guest requires Python 3,
 sudo, iproute2, runuser and tar. Workloads start offline. Harness placement
-and preview tunnels are not advertised.
+is not advertised. Preview tunnels are opt-in.
+
+Text reads and writes support up to 512 KiB within the 1 MiB JSON request
+limit. For binary artifacts use `read_file` with `encoding: "base64"` and
+`offset: 0`; advance by the decoded `bytes` count until `eof` is true.
+Each response contains up to 512 KiB of file data. The descriptor signals
+`binary_reads`, `workspace_hooks` and `service_command` for provisioners
+that support automated preparation and artifact capture.
 
 ## Long-running services
 

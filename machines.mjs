@@ -159,8 +159,11 @@ export async function run(vm, p, expires, signal, memory, network) {
       typeof p.path === "string" && !p.path.includes("\0"));
     args.path = p.path;
     if (p.operation === "write_file") {
-      requireValid(typeof p.content === "string" && Buffer.byteLength(p.content) <= 65536);
+      requireValid(typeof p.content === "string" && Buffer.byteLength(p.content) <= 524288);
       args.content = p.content;
+    } else if (p.encoding != null) {
+      requireValid(p.encoding === "base64" && Number.isSafeInteger(p.offset ?? 0) && (p.offset ?? 0) >= 0);
+      Object.assign(args, {encoding: p.encoding, offset: p.offset ?? 0});
     }
   }
   const file = `job-${randomUUID()}`;

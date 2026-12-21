@@ -7,6 +7,11 @@
   "workloads": ["sandbox"],
   "max_cpus": 4,
   "max_memory_mib": 8192,
+  "metadata": {
+    "workspace_hooks": true,
+    "service_command": "/usr/local/bin/ap-services",
+    "binary_reads": true
+  },
   "runtimes": ["exedev", "cloud"],
   "operations": [
     "create", "terminate", "state", "exec_bounded",
