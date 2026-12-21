@@ -1,4 +1,4 @@
-// Accept only stdin. Never print a token, account names, or API error bodies.
+// Accept only stdin. Report generator errors without dumping the response.
 import { exedev } from "@exedev/sdk";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +21,15 @@ if (raw.startsWith("{")) {
   } catch {
     fail("Invalid JSON from SSH. Use generate-api-key --json.");
   }
-  if (response.error) fail("exe.dev rejected the key request. Check the generation command.");
+  if (response.error) {
+    const detail = typeof response.error === "string" ? response.error : response.error.message;
+    const reason = String(detail || response.code || "unknown error")
+      .replaceAll(response.token || "\0", "[redacted]")
+      .replace(/exe\d+\.[^\s]+|Bearer\s+\S+|[A-Za-z0-9._~+/=-]{40,}/gi, "[redacted]")
+      .replace(/[\x00-\x1f\x7f]/g, " ")
+      .slice(0, 300);
+    fail(`exe.dev: ${reason}`);
+  }
   token = response.token;
 }
 if (typeof token !== "string" || !/^[\x21-\x7e]{1,8192}$/.test(token))
