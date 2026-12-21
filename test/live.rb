@@ -45,6 +45,23 @@ class SurfaceLiveDispatchAndReconciliationTest
     live_call("terminate", id) if id
   end
 
+  test "live provider applies signed HTTPS policy before the workload" do
+    ComputeSurfaceRegistry.configure!([ComputeSurface.from_h(exedev_surface_descriptor)])
+    id = SecureRandom.hex(16)
+    now = Time.now.to_i
+    grant = sign({"aud" => "exedev", "jti" => SecureRandom.hex(16), "sub" => id,
+      "iat" => now, "exp" => now + 180, "repository" => "acme/demo", "cpus" => 1, "memory_mib" => 1024,
+      "network" => {"mode" => "allowlist", "allow_hosts" => ["registry.npmjs.org"],
+        "allow_patterns" => [], "allow_private" => [], "deny_cidrs" => []},
+      "command" => "curl -fsS -o /dev/null https://registry.npmjs.org/node/latest && echo allowed"})
+    post "/v1/sandboxes", params: JSON.generate({"lease" => grant}), headers: broker_json_headers
+    assert_response :ok
+    assert_equal 0, response.parsed_body["exit_code"]
+    assert_equal "allowed\n", response.parsed_body["stdout"]
+  ensure
+    live_call("terminate", id) if id
+  end
+
   test "live provider reclaims a VM at expiry without a provisioner request" do
     id = SecureRandom.hex(16)
     expiry = Time.now.to_i + 35
