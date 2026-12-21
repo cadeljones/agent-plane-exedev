@@ -121,6 +121,10 @@ that support automated preparation and artifact capture.
 through `state` with `include_log: true` while the command runs. Save the
 final receipt for completed commands. `git_identity` accepts author and
 optional committer objects (name and email only) for Git subprocesses.
+For long `ap run` commands, enroll with `--async-commands` on a provisioner
+that implements `metadata.async_commands`. The initial POST then returns
+a running receipt and the CLI polls for completion. Synchronous provisioners
+can exceed the stock dispatcher's 25-second launch deadline.
 
 ## Signed harness hosting
 

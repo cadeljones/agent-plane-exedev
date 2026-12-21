@@ -23,11 +23,12 @@ async function rpc(operation, params = {}) {
 }
 
 function enrollment() {
-  if (flags.some(f => !["--snapshots", "--images", "--offline", "--previews", "--harnesses"].includes(f))) throw Error("Unknown enrollment option");
+  if (flags.some(f => !["--snapshots", "--images", "--offline", "--previews", "--harnesses", "--async-commands"].includes(f))) throw Error("Unknown enrollment option");
   descriptor.operations = descriptor.operations.filter(op => (op !== "snapshot" || flags.includes("--snapshots")) &&
     (op !== "egress_policy" || !flags.includes("--offline")));
   if (flags.includes("--images")) descriptor.operations.push("prepare_image");
   if (flags.includes("--previews")) descriptor.operations.push("preview_tunnel");
+  if (flags.includes("--async-commands")) descriptor.metadata.async_commands = true;
   if (flags.includes("--harnesses")) {
     descriptor.operations.push("place_harness");
     descriptor.workloads.push("harness");
