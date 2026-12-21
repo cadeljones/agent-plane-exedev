@@ -16,7 +16,9 @@ function fixture(t) {
     async new(opts) {
       assert.equal(opts.memory, "2048M");
       const vm = { name: opts.name, tags: [opts.tag], files: {}, commands: [],
-        info: { comment: opts.comment, createdAt: "today", status: "running" },
+        info: { comment: opts.comment, createdAt: "today", status: "running", egressPolicy: opts.egress },
+        async pause() { this.info.status = "paused"; },
+        async cp(copy) { return api.new({ ...copy, tag: opts.tag, comment: opts.comment }); },
         async waitUntilReady() {},
         async writeFile(path, value) { this.files[path] = value; },
         async ssh(command) {
@@ -58,6 +60,30 @@ test("separate harness and sandbox, pinned guest startup and restart cleanup", a
   expire();
   await restarted.sweep();
   assert.equal(machines.size, 0);
+});
+
+test("a sealed disk survives build teardown and expiry but cannot be used outside its scope", async t => {
+  const { start, machines, sandbox, expire } = fixture(t);
+  const scope = { project: "demo", compartment: "team" };
+  const create = { ...sandbox, ...scope };
+  const service = start();
+  await service.request(create);
+  const seal = { ...create, operation: "snapshot" };
+  const { snapshot_id } = await service.request(seal);
+  assert.deepEqual(await start().request(seal), { snapshot_id });
+  await service.request({ ...create, operation: "terminate" });
+  expire();
+  const fresh = start();
+  await fresh.sweep();
+  assert.equal(machines.size, 1);
+  const clone = { ...create, sandbox_id: "new", snapshot_id, expires_at: sandbox.expires_at + 200 };
+  for (const override of [{ compartment: "other" }, { project: "other" }, { runtime: "cloud" }])
+    await assert.rejects(fresh.request({ ...clone, ...override }), /unauthorized/);
+  await assert.rejects(fresh.request({ ...create, operation: "wake" }), /unauthorized/);
+  await fresh.request(clone);
+  assert.equal(machines.size, 2);
+  await fresh.request({ operation: "terminate", snapshot_id, surface_id: "exedev" });
+  assert.equal(machines.size, 1);
 });
 
 test("reject an untrusted callback before provisioning", async t => {

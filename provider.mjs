@@ -2,16 +2,24 @@ import { randomBytes, createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { initialize, placement, requireValid, run, wake } from "./machines.mjs";
+import { initialize, placement, requireValid, run, seal, wake } from "./machines.mjs";
 
 const tag = "ap-native-worker";
 export const computeOperations = Object.freeze(["create", "terminate", "state",
-  "exec_bounded", "read_file", "write_file", "suspend", "wake"]);
+  "exec_bounded", "read_file", "write_file", "suspend", "wake", "snapshot"]);
 const operations = new Set([...computeOperations, "place_harness"]);
+
+function scope(p) {
+  for (const v of [p.project, p.compartment])
+    requireValid(typeof v === "string" && v.length > 0 && v.length <= 256 && !v.includes("\0"));
+  return JSON.stringify([p.project, p.compartment, p.runtime ?? "exedev"]);
+}
 
 export function provider(api, env, now = Date.now) {
   const dir = env.STATE_DIRECTORY;
   const capacity = Number(env.AP_MAX_WORKERS ?? 2);
+  const maxSnapshots = Number(env.AP_MAX_SNAPSHOTS ?? 2);
+  requireValid(Number.isSafeInteger(maxSnapshots) && maxSnapshots > 0);
   requireValid(Number.isSafeInteger(capacity) && capacity > 0);
   const slots = new Map();
   const locks = new Map();
@@ -67,7 +75,27 @@ export function provider(api, env, now = Date.now) {
     }
     return { sandbox_id: id, state: "missing" };
   }
-  async function create(id, p, signal) {
+  async function snapshot(slot, p, signal) {
+    requireValid(slot.scope === scope(p) && !slot.harness, "unauthorized_operation");
+    if (slot.snapshot) return { snapshot_id: slot.snapshot };
+    const vm = await locate(slot, signal);
+    requireValid(vm?.info.status === "running", "sandbox_stopped");
+    await seal(vm, signal);
+    requireValid((await locate(slot, signal))?.info.status === "paused", "snapshot_pending");
+    requireValid([...slots.values()].filter(s => s.snapshot && !s.retired).length < maxSnapshots,
+      "capacity_exhausted");
+    // Promote the paused disk in one journal update. The build ID loses all
+    // access immediately; only snapshot retirement can now delete this disk.
+    const snapshot = `snap-${randomBytes(16).toString("hex")}`;
+    save({ id: slot.id, scope: slot.scope, name: slot.name, marker: slot.marker,
+      created: slot.created, snapshot });
+    return { snapshot_id: snapshot };
+  }
+  function findSnapshot(key) {
+    requireValid(typeof key === "string" && /^snap-[0-9a-f]{32}$/.test(key));
+    return [...slots.values()].find(s => s.snapshot === key);
+  }
+  async function create(id, p, signal, parent) {
     const binding = createHash("sha256").update(JSON.stringify(p)).digest("hex");
     const existing = slots.get(id);
     if (existing) {
@@ -77,20 +105,22 @@ export function provider(api, env, now = Date.now) {
       return existing.result;
     }
     const plan = placement(p, env, now());
-    requireValid([...slots.values()].filter(s => s.name && !s.retired).length < capacity, "capacity_exhausted");
+    requireValid([...slots.values()].filter(s => s.name && !s.retired && !s.snapshot).length < capacity, "capacity_exhausted");
     const slot = { id, binding, expires: plan.expires, harness: plan.harness, memory: plan.memory_mib,
       identity: createHash("sha256").update(p.identity ?? id).digest("hex"),
-      name: `ap-${randomBytes(9).toString("hex")}`, marker: randomBytes(16).toString("hex") };
+      scope: p.project != null || p.compartment != null ? scope(p) : undefined,
+      name: `ap-${randomBytes(9).toString("hex")}`, marker: parent?.marker ?? randomBytes(16).toString("hex") };
     save(slot);
     signal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, plan.expires - now()))]);
     try {
       const inventory = await api.ls(undefined, { signal });
-      requireValid(inventory.filter(v => v.tags.includes(tag)).length < capacity, "capacity_exhausted");
+      const paused = new Set([...slots.values()].filter(s => s.snapshot && !s.retired).map(s => s.name));
+      requireValid(inventory.filter(v => v.tags.includes(tag) && !paused.has(v.name)).length < capacity, "capacity_exhausted");
       const memory = Math.max(2048, Math.ceil(plan.memory_mib / 512) * 512);
-      const vm = await api.new({ name: slot.name, tag, comment: slot.marker,
-        standalone: true, "no-email": true, cpu: plan.cpus, memory: `${memory}M`,
-        image: plan.image, egress: plan.harness ? "all" : "integrations",
-        waitUntil: "created", signal });
+      const opts = { name: slot.name, standalone: true, cpu: plan.cpus, memory: `${memory}M`,
+        egress: plan.harness ? "all" : "integrations", waitUntil: "created", signal };
+      const vm = parent ? await parent.vm.cp({ ...opts, "copy-tags": true }) :
+        await api.new({ ...opts, tag, comment: slot.marker, "no-email": true, image: plan.image });
       requireValid(vm.name === slot.name && vm.info.createdAt);
       slot.created = vm.info.createdAt;
       save(slot);
@@ -108,30 +138,65 @@ export function provider(api, env, now = Date.now) {
   }
   async function request(p, disconnected = new AbortController().signal) {
     requireValid(p.surface_id === "exedev" && operations.has(p.operation));
-    const id = p.harness_id ?? p.sandbox_id;
+    const id = p.harness_id ?? p.sandbox_id ?? p.snapshot_id;
     requireValid(typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id));
+    if (id.startsWith("snap-")) {
+      requireValid(["state", "terminate"].includes(p.operation) &&
+        (!p.snapshot_id || p.snapshot_id === id), "unauthorized_operation");
+      const parent = findSnapshot(id);
+      const missing = { sandbox_id: id, state: "missing" };
+      if (!parent) return missing;
+      return exclusive(parent.id, async () => {
+        if (slots.get(parent.id)?.snapshot !== id) return missing;
+        if (p.operation === "terminate") {
+          await retire(parent.id);
+          return missing;
+        }
+        return await locate(parent, AbortSignal.timeout(10000)) ?
+          { sandbox_id: id, state: "stopped" } : missing;
+      });
+    }
+    requireValid(p.snapshot_id == null || p.operation === "create");
     requireValid(p.operation === "place_harness" ? !!p.harness_id :
       (!p.harness_id || p.harness_id === p.sandbox_id));
     if (p.operation === "terminate") active.get(id)?.abort();
     const timeout = p.operation === "exec_bounded" ? 615000 : 120000;
     const signal = AbortSignal.any([disconnected, AbortSignal.timeout(timeout)]);
     if (p.operation === "state") {
-      const vm = await locate(slots.get(id), signal);
+      const current = slots.get(id);
+      const vm = current?.snapshot ? null : await locate(current, signal);
       return { sandbox_id: id, state: !vm ? "missing" :
         vm.info.status === "paused" ? "stopped" : "running" };
     }
     return exclusive(id, async () => {
+      const previous = slots.get(id);
+      if (previous?.snapshot && !previous.retired) {
+        if (p.operation === "terminate") return { sandbox_id: id, state: "missing" };
+        requireValid(p.operation === "snapshot", "unauthorized_operation");
+        return snapshot(previous, p, signal);
+      }
       if (p.operation === "terminate") return retire(id);
       signal.throwIfAborted();
       const controller = new AbortController();
       active.set(id, controller);
       try {
         const cancel = AbortSignal.any([signal, controller.signal]);
+        if (p.snapshot_id != null) {
+          const parent = findSnapshot(p.snapshot_id);
+          requireValid(parent && !parent.retired && parent.id !== id && parent.scope === scope(p), "unauthorized_operation");
+          return await exclusive(parent.id, async () => {
+            requireValid(slots.get(parent.id) === parent, "snapshot_missing");
+            const vm = await locate(parent, cancel);
+            requireValid(vm?.info.status === "paused" && vm.info.egressPolicy === "integrations", "snapshot_missing");
+            return create(id, p, cancel, { vm, marker: parent.marker });
+          });
+        }
         if (["create", "place_harness"].includes(p.operation)) return await create(id, p, cancel);
         const slot = slots.get(id);
         requireValid(slot?.ready && !slot.harness && !slot.retired && slot.expires > now(),
           "unauthorized_operation");
         const bounded = AbortSignal.any([cancel, AbortSignal.timeout(slot.expires - now())]);
+        if (p.operation === "snapshot") return await snapshot(slot, p, bounded);
         const vm = await locate(slot, bounded);
         requireValid(vm, "sandbox_missing");
         if (p.operation === "suspend") {
@@ -157,6 +222,7 @@ export function provider(api, env, now = Date.now) {
   async function sweep() {
     const work = [];
     for (const slot of slots.values()) {
+      if (slot.snapshot && !slot.retired) continue;
       if (slot.retired && !slot.name && slot.retired > now()) continue;
       if (!slot.retired && slot.expires > now() && (slot.ready || locks.has(slot.id))) continue;
       if (slot.expires <= now()) active.get(slot.id)?.abort();
