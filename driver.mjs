@@ -264,9 +264,12 @@ async function sandbox(p) {
       if ((await rpc("state")).state !== "running")
         throw Error("Worker stopped");
       return ok;
-    case "suspend":
-      await rpc("suspend");
+    case "suspend": {
+      const { state } = await rpc("suspend");
+      if (state === "missing") return { ...ok, stdout: "missing" };
+      if (state !== "stopped") throw Error("Unconfirmed suspension");
       return ok;
+    }
     case "wake":
       await rpc("wake", { identity: p.identity, expires: p.expires });
       await rpc("egress_policy", { mode: "none" });

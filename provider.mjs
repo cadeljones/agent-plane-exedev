@@ -442,7 +442,7 @@ function worker(api, file, now, workers) {
       }
     }
     if (!slot || slot.sandbox !== sandbox) {
-      if (operation === "state") return missing;
+      if (operation === "state" || operation === "suspend") return missing;
       if (operation === "terminate")
         return { ...missing, already_absent: true };
       throw conflict();
@@ -453,8 +453,17 @@ function worker(api, file, now, workers) {
       return { ...missing, already_absent: !vm };
     }
     if (!vm) {
+      if (operation === "suspend" && slot.confirmed) {
+        save(null);
+        return missing;
+      }
       if (operation === "state") return missing;
       throw unavailable();
+    }
+    if (now() >= slot.expires && (slot.snapshot || slot.suspended) &&
+        (operation === "state" || operation === "suspend")) {
+      await remove(vm, signal);
+      return missing;
     }
     const preserve =
       slot.role === "workspace" && operation === "suspend" && !slot.suspended;
