@@ -16,7 +16,7 @@ import { quote } from "@exedev/sdk";
 const guest = readFileSync(new URL("./guest.py", import.meta.url)).toString(
   "base64",
 );
-const tag = "agent-plane-worker";
+const tag = process.env.AP_WORKER_TAG || "agent-plane-worker";
 const runtime = "exedev";
 const profile = { cpus: 1, memory_mib: 2048 };
 const leaseMs = 10 * 60_000;
@@ -32,7 +32,8 @@ const fencePath = (dir, sandbox) =>
 function retire(dir, sandbox, now) {
   const path = fencePath(dir, sandbox);
   writeFileSync(path + ".new", String(now + maxLeaseMs + 60000), {
-    mode: 0o600, flush: true,
+    mode: 0o600,
+    flush: true,
   });
   renameSync(path + ".new", path);
   const fd = openSync(dir, "r");
@@ -420,9 +421,23 @@ function worker(api, file, now, workers) {
       if (slot && slot.binding !== binding) throw conflict();
       if (!slot) {
         // A lost state directory must not silently expand a dedicated test fleet.
+        const inventory = await api.ls(undefined, { signal });
+        const pin = join(dir, "harness-seed.json");
+        const seed = existsSync(pin) ? JSON.parse(readFileSync(pin)) : null;
+        const baseImage =
+          seed &&
+          inventory.find(
+            (vm) =>
+              vm.name === seed.name &&
+              vm.info.createdAt === seed.created &&
+              vm.info.comment === seed.marker &&
+              vm.tags.includes(tag) &&
+              vm.info.status === "paused" &&
+              vm.info.egressPolicy === "integrations",
+          );
         if (
-          (await api.ls(undefined, { signal })).some(
-            (vm) => vm.tags.includes(tag) && !known(vm),
+          inventory.some(
+            (vm) => vm.tags.includes(tag) && vm !== baseImage && !known(vm),
           )
         )
           throw busy();
@@ -430,7 +445,8 @@ function worker(api, file, now, workers) {
         const selected = p.image_id
           ? image(join(file, ".."), p.image_id)
           : undefined;
-        let source;
+        let source = role === "harness" ? baseImage : undefined;
+        if (role === "harness" && !source) throw unavailable();
         if (p.snapshot_id) {
           const parent = workers.get(p.snapshot_id);
           if (!parent?.snapshot()) throw conflict();
@@ -493,8 +509,11 @@ function worker(api, file, now, workers) {
       if (operation === "state") return missing;
       throw unavailable();
     }
-    if (now() >= slot.expires && (slot.snapshot || slot.suspended) &&
-        (operation === "state" || operation === "suspend")) {
+    if (
+      now() >= slot.expires &&
+      (slot.snapshot || slot.suspended) &&
+      (operation === "state" || operation === "suspend")
+    ) {
       await remove(vm, signal);
       return missing;
     }
@@ -658,23 +677,32 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
     }
     if (operation === "place_harness") {
       requireValid(
-        slot.role === "harness" && p.harness === "pi" && p.interface === "rpc",
+        slot.role === "harness" &&
+          typeof p.harness === "string" &&
+          /^[a-z][a-z0-9_-]{0,63}$/.test(p.harness) &&
+          ["rpc", "stream-json", "tui"].includes(p.interface) &&
+          bounded(p.memory_mib, slot.size.memory_mib),
       );
       const launch = await remote(
         vm,
         guestArgs({
           operation: "exec_bounded",
           command: [
+            "sudo",
+            "-n",
             "systemd-run",
-            "--user",
             "--quiet",
             "--collect",
             "--same-dir",
-            "--property=MemoryMax=1536M",
-            "--unit=ap-pi",
+            `--property=MemoryMax=${p.memory_mib}M`,
+            `--property=RuntimeMaxSec=${Math.max(1, Math.floor((slot.expires - now()) / 1000))}`,
+            "--property=TasksMax=160",
+            "--unit=ap-harness",
             "/usr/bin/python3",
             "-I",
-            "pi.py",
+            "worker.py",
+            p.harness,
+            p.interface,
           ],
         }),
         signal,
@@ -682,8 +710,8 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
       if (launch.exit_code !== 0) throw unavailable();
       return {
         ...base,
-        harness: "pi",
-        interface: "rpc",
+        harness: p.harness,
+        interface: p.interface,
         state: "starting",
         vm_name: vm.name,
       };
@@ -738,9 +766,12 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
       args.deadline_ms = start + remaining;
       signal = AbortSignal.any([
         workload.signal,
-        AbortSignal.timeout(Math.min(
-          slot.expires - start, remaining + (p.workload === "tool" ? toolDrainMs : 0),
-        )),
+        AbortSignal.timeout(
+          Math.min(
+            slot.expires - start,
+            remaining + (p.workload === "tool" ? toolDrainMs : 0),
+          ),
+        ),
       ]);
       signal.throwIfAborted();
     }
@@ -802,9 +833,12 @@ with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=5) as s:
       if (limit) {
         const remaining = deadline - now();
         if (remaining <= 0) throw busy();
-        const signals = [revoked, AbortSignal.timeout(
-          remaining + (p.workload === "tool" ? toolDrainMs : 0),
-        )];
+        const signals = [
+          revoked,
+          AbortSignal.timeout(
+            remaining + (p.workload === "tool" ? toolDrainMs : 0),
+          ),
+        ];
         if (disconnected) signals.push(disconnected);
         const work = AbortSignal.any(signals);
         work.throwIfAborted();

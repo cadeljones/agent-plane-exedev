@@ -2,9 +2,9 @@
 
 External JSON-RPC compute plugin plus a trusted `driver` for signed execution.
 Stock `speedshop/agent-plane` at `aaa4052` supports explicit plugin operations.
-For native CLI sessions use the local `feature/external-execution` runtime and
-broker changes at `7e40116` (upstream proposal: speedshop/agent-plane#384).
-This is a single-operator Linux deployment. Each Pi RPC harness gets a
+For hosted sessions use the matching `work/portable-harness` runtime and
+guest overlay (external driver proposal: speedshop/agent-plane#387).
+This is a single-operator Linux deployment. Each hosted harness gets a
 standalone VM. The first workspace tool starts a second VM on demand.
 
 ## How it works
@@ -30,7 +30,7 @@ string pins a creation retry; it is **not** a signed execution grant.
 | `terminate` | Checks name, tag, marker and creation timestamp when available. Removes only a matched VM and checks absence. Safe to repeat. |
 | `suspend` / `wake` | Pause, confirm stopped, require a new identity on wake. The signed runtime invalidates the old placement. |
 | `snapshot` | Freeze a build VM; clone only into the same project scope via `create.snapshot_id`. Signed jobs include source and setup in the scope. |
-| `place_harness` | Launch the staged Pi RPC process on a dedicated harness VM. |
+| `place_harness` | Launch the trusted guest worker under the lease and memory limits on a dedicated clone. |
 | `egress_policy` | Workspace `mode: none` only, using a loopback-only network namespace. No custom host allowlists. |
 | `prepare_image` | Verify a staged OCI index by SHA-256 and resolve Linux/amd64 in an operator mirror. Stage `images/<hex>/{index.json,repository}` in the state directory. Custom image boot has only fixture coverage. |
 
@@ -135,6 +135,27 @@ running until the reservation clears and independently check `ssh exe.dev ls`
 from the operator machine. Review any remaining tagged VM before manual removal.
 Never put a real exe.dev token in a surface descriptor or the repo.
 
+### Portable guest installation (experimental)
+
+Build the overlay with `harnesses/portable/package.sh /path/to/bundle.tgz`
+from the matching Agent Plane checkout. Install `bridge.mjs` and `worker.py`
+from that directory in `portable/` alongside `driver.mjs`. With the fleet
+idle, run `bin/node build-seed.mjs build STATE /path/to/bundle.tgz`, where
+STATE is the absolute provider state directory. The build creates a paid VM
+with package download access. It must finish and seal the base with restricted
+egress before any launches. Only the controller holds the management token.
+The paused base disk remains billable until explicitly removed with
+`bin/node build-seed.mjs remove STATE` after draining workers. On interruption
+check the printed seed name against inventory before retrying.
+
+The seed pin is local to STATE; two installations must not share a fleet
+tag or an active seed. Set `AP_WORKER_TAG` identically for the builder, service
+and probe. On a test installation create `isolated-provider` next to the
+driver to require `provider.sock` there, without fallback to the normal socket.
+The integration probe uses its own issuer and inference relay, not the
+appliance broker or subscription credentials. Run from this directory with
+`AP_RUNTIME=/absolute/ap-runtime AP_SEED=STATE/harness-seed.json bin/node test/elastic.mjs --live HARNESS`.
+
 ### Signed runtime integration on the controller
 
 1. Check out the patched tree at `~/agent-plane`. Build with
@@ -156,12 +177,13 @@ Never put a real exe.dev token in a surface descriptor or the repo.
    session disks on revocation. Configure `BROKER_HOST_KEY_FILE`,
    `BROKER_PI_MODEL=gpt-4.1-mini`, `DISPATCHER_PANE_SOCKET=/tmp/panes.sock`
    and `DISPATCHER_HARNESS_BRIDGE_CMD=/app/bin/ap-pane-bridge`.
-4. Commit the Pi template and route in the catalog, then pin the revision in
+4. Commit the harness template and compatible model route in the catalog, then pin the revision in
    `client.json`. The live route uses `https://llm.int.exe.xyz/v1/chat/completions`.
    Put trusted `git archive --format=tar.gz` bundles (maximum 2 MiB) in
    `~/ap-runtime/sources/OWNER/REPO.tar.gz`, or `scratch.tar.gz`. These
-   are staged revisions; remote checkout, artifacts, MCP, and other harnesses
-   are not supported.
+   are staged revisions; remote checkout and artifacts are not supported.
+   The portable transport forwards the optional MCP socket only if the runtime
+   supplies one. Provider code never selects a model, route, or credential.
 5. For local previews configure `preview_origin=http://localhost:4084`,
    `preview_tunnel_addr=tcp://127.0.0.1:4085` and runtime `preview/` with
    `ca.pem`, `client.pem`, `client.key`. The gateway certificate must cover
@@ -171,7 +193,7 @@ Run paid probes sequentially with no unrelated workers:
 
 ```sh
 bin/node test/snapshot.mjs --live
-bin/node test/elastic.mjs --live
+# Use the portable integration probe above with explicit runtime and seed.
 python3 test/cli.py --live
 ```
 

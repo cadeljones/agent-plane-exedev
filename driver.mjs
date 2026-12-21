@@ -1,19 +1,17 @@
 import { connect } from "node:net";
-import { request } from "node:http";
-import { readFileSync, existsSync, writeFileSync, renameSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { createInterface } from "node:readline";
-import { gzipSync, gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 
-const [op, id, sockets, settings, data, harness, mode, expiry] =
+const [op, id, sockets, settings, data, harness, mode, expiry, cpus, memory] =
   process.argv.slice(2);
 const ok = { exit_code: 0, stdout: "", stderr: "" };
 if (!/^[0-9a-f]{32}$/.test(id)) throw Error("Invalid job");
 async function rpc(operation, params = {}, target = id) {
   const socket = connect(
-    `/run/user/${process.getuid()}/ap-exedev/provider.sock`,
+    existsSync(new URL("./isolated-provider", import.meta.url))
+      ? new URL("./provider.sock", import.meta.url).pathname
+      : `/run/user/${process.getuid()}/ap-exedev/provider.sock`,
   );
   socket.setTimeout((params.workload ? params.timeout_ms : 0) + 13500, () =>
     socket.destroy(Error("Provider timeout")),
@@ -132,14 +130,27 @@ if test "$2" = yes; then
   git config --global --get-all include.path | grep -Fxq "$1" ||
     git config --global --add include.path "$1"
 fi`;
-  await exec([...isolated, "sh", "-ec", setup, "sh", file, p.git ? "yes" : "no"], "prepare");
+  await exec(
+    [...isolated, "sh", "-ec", setup, "sh", file, p.git ? "yes" : "no"],
+    "prepare",
+  );
   if (!p.git) return;
-  await exec([
-    ...isolated, "sh", "-ec", p.git_bootstrap, "sh", file, "/workspace/hooks",
-    ...["author", "committer", "co_author"].flatMap((k) => [
-      p.git[k]?.name ?? "", p.git[k]?.email ?? "",
-    ]),
-  ], "prepare");
+  await exec(
+    [
+      ...isolated,
+      "sh",
+      "-ec",
+      p.git_bootstrap,
+      "sh",
+      file,
+      "/workspace/hooks",
+      ...["author", "committer", "co_author"].flatMap((k) => [
+        p.git[k]?.name ?? "",
+        p.git[k]?.email ?? "",
+      ]),
+    ],
+    "prepare",
+  );
 }
 
 // Select a repository override before the shell parses any catalog code.
@@ -158,7 +169,10 @@ elif test -n "$2"; then
   esac
 fi
 sync`;
-  await exec([...isolated, "sh", "-ec", script, "sh", `.agents/${name}`, fallback || ""], "prepare");
+  await exec(
+    [...isolated, "sh", "-ec", script, "sh", `.agents/${name}`, fallback || ""],
+    "prepare",
+  );
 }
 
 async function sandbox(p) {
@@ -345,165 +359,37 @@ async function sandbox(p) {
   }
 }
 
-function relay(path, body, signal) {
-  const tool = path === "/v1/tools";
-  if (!tool && !["/v1/chat/completions", "/v1/messages"].includes(path))
-    throw Error("Invalid relay path");
-  const headers = { "content-type": "application/json" };
-  if (tool)
-    headers.authorization =
-      "Bearer " + readFileSync(join(settings, "session.token"), "utf8");
-  return new Promise((resolve, reject) => {
-    const req = request(
-      {
-        socketPath: join(sockets, tool ? "sandbox" : "model"),
-        path,
-        method: "POST",
-        headers,
-        signal,
-      },
-      (res) => {
-        let text = "";
-        res.setEncoding("utf8");
-        res.on("error", reject);
-        res.on("data", (chunk) => {
-          text += chunk;
-          if (text.length > (tool ? 3 * 1024 * 1024 + 4096 : 1024 * 1024))
-            res.destroy(Error("Relay limit"));
-        });
-        res.on("end", () =>
-          resolve({
-            status: res.statusCode,
-            type: res.headers["content-type"],
-            body: text,
-          }),
-        );
-      },
-    );
-    req.on("error", reject);
-    req.setTimeout(tool ? 630000 : 130000, () =>
-      req.destroy(Error("Relay timeout")),
-    );
-    req.end(body);
-  });
-}
-async function download(name) {
-  const count = Number((await rpc("read_file", { path: name })).content);
-  if (!Number.isInteger(count) || count < 1 || count > 94)
-    throw Error("Invalid relay length");
-  let encoded = "";
-  for (let i = 0; i < count; i++)
-    encoded += (await rpc("read_file", { path: `${name}.${i}` })).content;
-  return gunzipSync(Buffer.from(encoded, "base64"), {
-    maxOutputLength: 4 * 1024 * 1024,
-  });
-}
-async function hosted() {
-  if (harness !== "pi" || mode !== "rpc") throw Error("Expected Pi RPC");
-  const session = JSON.parse(readFileSync(join(settings, "session.json")));
-  if (session.mcp_url) throw Error("MCP transport unavailable");
-  const transcript = join(data, "pi.jsonl");
-  const queue = [];
-  const shutdown = new AbortController();
-  const stop = () => shutdown.abort();
-  const signal = AbortSignal.any([
-    shutdown.signal,
-    AbortSignal.timeout(Math.max(0, Number(expiry) * 1000 - Date.now())),
-  ]);
-  const lines = createInterface({ input: process.stdin });
-  lines.on("line", (s) => {
-    try {
-      const msg = JSON.parse(s);
-      if (
-        [
-          "prompt",
-          "abort",
-          "get_state",
-          "get_messages",
-          "steer",
-          "follow_up",
-        ].includes(msg.type) &&
-        queue.length < 32
-      )
-        queue.push(s);
-    } catch {}
-  });
-  const control = connect(join(sockets, "control"));
-  control.on("error", stop);
-  control.on("close", stop);
-  control.on("data", stop);
-  process.on("SIGTERM", stop);
-  try {
+try {
+  if (op === "harness") {
+    const { host } = await import("./portable/bridge.mjs");
+    // ap-runtime journals this placement before spawning us. Its finalizer
+    // owns deletion (including on startup failure); don't spend the guest's
+    // cooperative shutdown window waiting for an additional VM deletion.
     await rpc("create", {
       identity: id,
       role: "harness",
-      resources: { cpus: 1, memory_mib: 2048 },
       expires: Number(expiry),
+      resources: {
+        cpus: Number(cpus),
+        memory_mib: Math.max(2048, Math.ceil(Number(memory) / 512) * 512),
+      },
     });
-    for (const path of ["pi.py", "extension.mjs"])
-      await rpc("write_file", {
-        path,
-        content: readFileSync(new URL(path, import.meta.url), "utf8"),
-      });
-    await rpc("write_file", {
-      path: "config.json",
-      content: JSON.stringify(session),
+    await host({
+      sockets,
+      settings,
+      data,
+      expiry: Number(expiry),
+      upload,
+      start: () =>
+        rpc("place_harness", {
+          harness,
+          interface: mode,
+          memory_mib: Number(memory),
+        }),
+      exchange: async (frame) =>
+        (await exec(["python3", "-I", "worker.py", "poll", frame])).stdout,
     });
-    if (existsSync(transcript))
-      await upload("pi.jsonl", readFileSync(transcript));
-    if (existsSync(join(settings, "AGENTS.md")))
-      await upload("AGENTS.md", readFileSync(join(settings, "AGENTS.md")));
-    await rpc("place_harness", { harness, interface: mode });
-    let ready = false;
-    while (!signal.aborted && Date.now() < Number(expiry) * 1000) {
-      const input = queue.shift() ?? "";
-      if (input) await upload("input.tmp", input + "\n");
-      const frame = JSON.parse(
-        (await exec(["python3", "-I", "pi.py", "poll"])).stdout,
-      );
-      if (frame.failed) throw Error("Pi exited");
-      if (frame.ready && !ready) {
-        control.write(Buffer.from([1]));
-        ready = true;
-      }
-      if (frame.saved) {
-        const bytes = await download("saved");
-        writeFileSync(transcript + ".tmp", bytes, { mode: 0o600 });
-        renameSync(transcript + ".tmp", transcript);
-        await exec(["rm", "-f", "saved"]);
-      }
-      if (frame.out) process.stdout.write(Buffer.from(frame.out, "base64"));
-      if (frame.request) {
-        const req = JSON.parse(await download("request"));
-        const response = await relay(req.path, req.body, signal);
-        await upload("answer.tmp", gzipSync(JSON.stringify(response)));
-        await exec(["mv", "answer.tmp", "answer"]);
-      }
-      await delay(150);
-    }
-  } catch (e) {
-    if (signal.aborted && e.name === "AbortError") return;
-    console.error(
-      "Harness transport failure",
-      e.stack?.match(/driver\.mjs:\d+/g),
-      e.message.match(
-        /^(create|exec_bounded|write_file): \w+|^Guest operation failed \(\w+\)|^Pi exited/,
-      )?.[0],
-    );
-    throw e;
-  } finally {
-    lines.close();
-    process.stdin.pause();
-    try {
-      await rpc("terminate");
-    } finally {
-      control.destroy();
-    }
-  }
-}
-try {
-  if (op === "harness") await hosted();
-  else if (op === "preview") {
+  } else if (op === "preview") {
     // A browser connection stays open while awaiting the response. Read exactly
     // one framed HTTP request instead of waiting for the tunnel to close.
     let bytes = Buffer.alloc(0),

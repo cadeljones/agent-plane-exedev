@@ -4,3 +4,5 @@ node_modules/
 *.sock
 state/
 bin/
+portable
+isolated-provider
