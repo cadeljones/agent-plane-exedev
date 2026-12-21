@@ -8,7 +8,6 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@exedev/sdk": "0.7.0",
-    "agent-plane-remote-bridge": "file:vendor/agent-plane-remote-bridge-0.1.0.tgz"
+    "@exedev/sdk": "0.7.0"
   }
 }

@@ -2,60 +2,45 @@ import { createServer } from "node:net";
 import { chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { exedev } from "@exedev/sdk";
-import { provider, workloadLimit } from "./provider.mjs";
+import { provider } from "./provider.mjs";
 
 export function listen(backend, path) {
-  const server = createServer((socket) => {
+  const server = createServer(socket => {
+    const controller = new AbortController();
+    socket.once("close", () => controller.abort());
     socket.on("error", () => socket.destroy());
-    socket.setTimeout(13000, () => socket.destroy());
+    socket.setTimeout(5000, () => socket.destroy());
     socket.setEncoding("utf8");
-    let text = "";
-    async function receive(chunk) {
-      text += chunk;
-      if (text.length > 230000) return socket.destroy();
-      if (!text.includes("\n")) return;
+    let input = "";
+    socket.on("data", async function receive(chunk) {
+      input += chunk;
+      if (input.length > 1048576) return socket.destroy();
+      if (!input.includes("\n")) return;
       socket.off("data", receive);
+      socket.setTimeout(0);
       try {
-        const params = JSON.parse(text);
-        const limit = workloadLimit(params);
-        const client = new AbortController();
-        if (limit) {
-          socket.setTimeout(limit + 13000);
-          socket.once("close", () => client.abort());
-        } else socket.pause();
-        const reply = await backend.request(params, client.signal);
-        socket.end(JSON.stringify(reply));
-      } catch {
-        socket.destroy();
+        const result = await backend.request(JSON.parse(input), controller.signal);
+        socket.end(JSON.stringify({ result }));
+      } catch (err) {
+        const reason_code = err.reason ?? "surface_unreachable";
+        const message = "exe.dev operation failed";
+        socket.end(JSON.stringify({ error: { code: -32000, message,
+          data: { reason_code, message, corrective_action: "Check surface configuration and worker inventory." } } }));
       }
-    }
-    socket.on("data", receive);
+    });
   });
-  server.maxConnections = 8;
+  server.maxConnections = 32;
   return server.listen(path, () => chmodSync(path, 0o600));
 }
 
 if (import.meta.main) {
   process.umask(0o077);
-  const { RUNTIME_DIRECTORY, STATE_DIRECTORY, CREDENTIALS_DIRECTORY } =
-    process.env;
-  const token = readFileSync(
-    join(CREDENTIALS_DIRECTORY, "exe-token"),
-    "utf8",
-  ).trim();
-  if (!token || /\s/.test(token))
-    throw new Error("Missing or invalid exe-token file");
-  const backend = provider(
-    exedev({ token }),
-    STATE_DIRECTORY,
-    Date.now,
-    Number(process.env.AP_MAX_WORKERS ?? 1),
-  );
-  const sweep = () =>
-    backend
-      .sweep()
-      .catch(() => console.error("Cleanup deferred; check tagged inventory."));
+  const env = process.env;
+  const token = readFileSync(join(env.CREDENTIALS_DIRECTORY, "exe-token"), "utf8").trim();
+  if (!token) throw Error("Missing controller credential");
+  const backend = provider(exedev({ token }), env);
+  const sweep = () => backend.sweep().catch(() => console.error("Worker reconciliation pending"));
   await sweep();
-  setInterval(sweep, 30000);
-  listen(backend, join(RUNTIME_DIRECTORY, "provider.sock"));
+  setInterval(sweep, 5000).unref();
+  listen(backend, join(env.RUNTIME_DIRECTORY, "provider.sock"));
 }

@@ -11,8 +11,8 @@ const mandatory = [
   "terminate",
 ];
 const surface = "exedev";
-const optional = ["suspend","wake","snapshot","place_harness","prepare_image","egress_policy"];
-const socketPath = "/run/ap-exedev/provider.sock";
+const optional = ["place_harness"];
+const socketPath = "/run/ap-native/provider.sock";
 
 function error(reason_code, message, corrective_action, code = -32000) {
   return {
@@ -22,14 +22,15 @@ function error(reason_code, message, corrective_action, code = -32000) {
 
 async function forward(params) {
   const socket = net.createConnection(socketPath);
-  socket.setTimeout(13000, () => socket.destroy(new Error("timeout")));
+  socket.setTimeout(params.operation === "exec_bounded" ? 615000 : 120000,
+    () => socket.destroy(new Error("timeout")));
   try {
     socket.write(JSON.stringify(params) + "\n");
     let text = "";
     socket.setEncoding("utf8");
     for await (const chunk of socket) {
       text += chunk;
-      if (text.length > 900000) throw new Error("response too large");
+      if (text.length > 4 * 1024 * 1024) throw new Error("response too large");
     }
     return JSON.parse(text);
   } finally {
@@ -56,7 +57,7 @@ async function handle({ jsonrpc, method, params, id }) {
   }
   const operation = method.slice(8);
   if (operation === "capabilities")
-    return { result: { mandatory, optional } };
+    return { result: { mandatory, optional, operations: [...mandatory, ...optional] } };
   if (![...mandatory,...optional].includes(operation)) {
     return error(
       "unsupported_operation",
@@ -86,7 +87,7 @@ async function main() {
     process.stdin.setEncoding("utf8");
     for await (const chunk of process.stdin) {
       text += chunk;
-      if (text.length > 65536) throw new Error("oversize");
+      if (text.length > 1048576) throw new Error("oversize");
     }
     const request = JSON.parse(text);
     if (["string", "number"].includes(typeof request?.id)) id = request.id;

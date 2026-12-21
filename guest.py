@@ -1,5 +1,4 @@
 """Runs inside a disposable exe.dev guest only. Input is encoded data, never shell syntax."""
-import base64
 import json
 import os
 import selectors
@@ -97,7 +96,7 @@ def execute(args):
 
 
 def run(args):
-    root = directory(None, "workspace")
+    root = os.open("/workspace/repo", os.O_DIRECTORY | os.O_NOFOLLOW)
     os.fchdir(root)
     if args["operation"] == "exec_bounded":
         return execute(args)
@@ -123,6 +122,6 @@ def run(args):
 
 
 try:
-    print(json.dumps(run(json.loads(base64.b64decode(sys.argv[1]))), ensure_ascii=False))
+    print(json.dumps(run(json.load(sys.stdin)), ensure_ascii=False))
 except (OSError, ValueError, subprocess.SubprocessError):
     sys.exit(2)

@@ -1,0 +1,79 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { provider } from "../provider.mjs";
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), "native-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { STATE_DIRECTORY: dir, AP_CONTROL_ORIGIN: "https://controller.example",
+    AP_GUEST_IMAGES: JSON.stringify({ pi: `registry.example/pi@sha256:${"a".repeat(64)}` }) };
+  const machines = new Map();
+  const api = {
+    async ls() { return [...machines.values()]; },
+    async new(opts) {
+      const vm = { name: opts.name, tags: [opts.tag], files: {}, commands: [],
+        info: { comment: opts.comment, createdAt: "today", status: "running" },
+        async waitUntilReady() {},
+        async writeFile(path, value) { this.files[path] = value; },
+        async ssh(command) {
+          this.commands.push(command);
+          return { exitCode: 0, stdout: '{"timed_out":true,"truncated":false}' };
+        },
+        async rm() { machines.delete(this.name); } };
+      machines.set(vm.name, vm);
+      return vm;
+    }
+  };
+  let now = Date.now();
+  const start = () => provider(api, env, () => now);
+  const expires_at = Math.floor(now / 1000) + 100;
+  const base = { surface_id: "exedev", expires_at, resources: { cpus: 1, memory_mib: 1536 } };
+  const sandbox = { ...base, sandbox_id: "work", operation: "create", runtime: "exedev" };
+  const harness = { ...base, harness_id: "host", sandbox_id: "work", operation: "place_harness",
+    harness: "pi", interface: "rpc", guest_bootstrap: {
+      command: ["ap-harness-guest", "remote", "pi", "rpc", String(expires_at)],
+      control_url: "https://controller.example/v1/harnesses/host/guest", guest_auth: "x".repeat(43)
+    } };
+  return { machines, start, sandbox, harness, dir, expire: () => { now += 101000; } };
+}
+
+test("separate harness and sandbox, pinned guest startup and restart cleanup", async t => {
+  const { start, machines, harness, sandbox, expire, dir } = fixture(t);
+  const service = start();
+  await service.request(sandbox);
+  assert.equal((await service.request(harness)).status, "starting");
+  const [, vm] = machines.values();
+  assert.match(vm.commands[0], /ap-harness-guest/);
+  assert.ok(!vm.commands.join("").includes(harness.guest_bootstrap.guest_auth));
+  assert.ok(!readFileSync(join(dir, "host.json"), "utf8").includes(harness.guest_bootstrap.guest_auth));
+  const restarted = start();
+  await restarted.request({ surface_id: "exedev", operation: "terminate", sandbox_id: "host", harness_id: "host" });
+  assert.equal(machines.size, 1);
+  await assert.rejects(start().request(harness), /unauthorized/);
+  expire();
+  await restarted.sweep();
+  assert.equal(machines.size, 0);
+});
+
+test("reject an untrusted callback before provisioning", async t => {
+  const { start, machines, harness } = fixture(t);
+  harness.guest_bootstrap.control_url = "https://other.example";
+  await assert.rejects(start().request(harness), /unauthorized/);
+  assert.equal(machines.size, 0);
+});
+
+test("timeout is not a successful command; replacement VM is never deleted", async t => {
+  const { start, machines, sandbox } = fixture(t);
+  const service = start();
+  await service.request(sandbox);
+  const result = await service.request({ ...sandbox, operation: "exec_bounded",
+    command: ["sleep", "60"], max_output_bytes: 262144, timeout_ms: 30000 });
+  assert.equal(result.exit_code, 124);
+  const [vm] = machines.values();
+  vm.info.comment = "another owner";
+  await assert.rejects(service.request({ ...sandbox, operation: "terminate" }), /unauthorized/);
+  assert.equal(machines.size, 1);
+});

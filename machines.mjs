@@ -1,0 +1,113 @@
+import { quote } from "@exedev/sdk";
+import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+
+const helper = readFileSync(new URL("./guest.py", import.meta.url));
+const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const repository = /^[A-Za-z0-9_-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/;
+
+export function requireValid(ok, code = "invalid_parameters") {
+  if (!ok) throw Object.assign(new Error(code), { reason: code });
+}
+
+export function placement(p, env, now) {
+  const harness = p.operation === "place_harness";
+  const { cpus, memory_mib } = p.resources ?? {};
+  const expires = p.expires_at ?? (harness ? null : Math.floor(now / 1000) + 600);
+  requireValid(Number.isSafeInteger(expires) && expires * 1000 > now &&
+    expires * 1000 <= now + 3600000);
+  requireValid(Number.isInteger(cpus) && cpus >= 1 && cpus <= 4 &&
+    Number.isInteger(memory_mib) && memory_mib >= 512 && memory_mib <= 8192);
+  const plan = { harness, cpus, memory_mib, expires: expires * 1000 };
+  if (!harness) {
+    requireValid(!p.runtime || p.runtime === "exedev");
+    requireValid(!p.snapshot_id && !p.image_id && !p.network, "unsupported_operation");
+    if (p.repository) {
+      requireValid(typeof p.repository === "string" && repository.test(p.repository));
+      plan.source = readFileSync(join(env.STATE_DIRECTORY, "sources", `${p.repository}.tar.gz`));
+    }
+    return plan;
+  }
+  const b = p.guest_bootstrap;
+  requireValid(typeof p.harness === "string" && identifier.test(p.harness) &&
+    typeof p.interface === "string" && identifier.test(p.interface) &&
+    typeof b?.guest_auth === "string" && /^[\w-]{43}$/.test(b.guest_auth));
+  const argv = ["ap-harness-guest", "remote", p.harness, p.interface, String(expires)];
+  requireValid(JSON.stringify(b.command) === JSON.stringify(argv));
+  const origin = env.AP_CONTROL_ORIGIN;
+  requireValid(origin?.startsWith("https://") && new URL(origin).origin === origin &&
+    b.control_url === `${origin}/v1/harnesses/${p.harness_id}/guest`, "unauthorized_operation");
+  const image = JSON.parse(env.AP_GUEST_IMAGES || "{}")[p.harness];
+  requireValid(typeof image === "string" && /@sha256:[a-f0-9]{64}$/.test(image),
+    "unsupported_operation");
+  const variables = { AP_CONTROL_URL: b.control_url, AP_GUEST_TOKEN: b.guest_auth };
+  for (const name of ["model_upstream", "mcp_upstream"]) {
+    if (!b[name]) continue;
+    const key = `AP_${name.toUpperCase()}`;
+    requireValid(b[name] === env[key] && /^[\w.-]+:\d{1,5}$/.test(b[name]), "unauthorized_operation");
+    variables[key] = b[name];
+  }
+  return { ...plan, image, argv, variables };
+}
+
+async function ssh(vm, command, signal) {
+  const result = await vm.ssh(command, { signal, maxOutputBytes: 4 * 1024 * 1024 });
+  requireValid(result.exitCode === 0, "guest_operation_failed");
+  return result.stdout;
+}
+
+export async function initialize(vm, plan, signal) {
+  await vm.waitUntilReady({ signal, waitUntil: "ssh", timeoutMs: 60000 });
+  const options = { signal, mode: 0o600 };
+  if (plan.harness) {
+    const data = Object.entries(plan.variables).map(([k, v]) => `${k}=${v}\n`).join("");
+    await vm.writeFile("ap-guest.env", data, options);
+    await ssh(vm, `set -eu
+test -x /usr/local/bin/ap-harness-guest
+sudo -n install -m 600 ap-guest.env /run/ap-guest.env
+rm ap-guest.env
+sudo -n systemd-run --unit=ap-guest --property=EnvironmentFile=/run/ap-guest.env \
+  --property=User=exedev --property=RuntimeMaxSec=${Math.ceil((plan.expires - Date.now()) / 1000)} \
+  /usr/local/bin/${plan.argv[0]} ${plan.argv.slice(1).map(quote).join(" ")}`, signal);
+    return;
+  }
+  await vm.writeFile("ap-helper.py", helper, options);
+  if (plan.source) await vm.writeFile("source.tar.gz", plan.source, options);
+  await ssh(vm, `set -eu
+sudo -n install -m 555 ap-helper.py /opt/ap-helper.py
+sudo -n install -d -m 700 -o nobody /workspace/repo
+sudo -n ip netns add ap
+sudo -n ip -n ap link set lo up
+${plan.source ? "sudo -n ip netns exec ap runuser -u nobody -- tar xzf - -C /workspace/repo < source.tar.gz" : ""}`, signal);
+}
+
+export async function run(vm, p, expires, signal) {
+  const args = { operation: p.operation };
+  if (p.operation === "exec_bounded") {
+    const { command, timeout_ms = 5000, max_output_bytes = 32768 } = p;
+    requireValid(Array.isArray(command) && command.length > 0 && command.length <= 256 &&
+      command.every(s => typeof s === "string" && !s.includes("\0")) &&
+      Number.isSafeInteger(timeout_ms) && timeout_ms > 0 &&
+      Number.isSafeInteger(max_output_bytes) && max_output_bytes > 0 && max_output_bytes <= 262144);
+    const deadline_ms = Math.min(expires, (p.expires_at ?? expires / 1000) * 1000);
+    requireValid(Number.isFinite(deadline_ms) && deadline_ms > Date.now());
+    Object.assign(args, { command, timeout_ms: Math.min(timeout_ms, 600000),
+      deadline_ms, max_output_bytes });
+  } else {
+    requireValid(["read_file", "write_file"].includes(p.operation) &&
+      typeof p.path === "string" && !p.path.includes("\0"));
+    args.path = p.path;
+    if (p.operation === "write_file") {
+      requireValid(typeof p.content === "string" && Buffer.byteLength(p.content) <= 65536);
+      args.content = p.content;
+    }
+  }
+  const file = `job-${randomUUID()}`;
+  await vm.writeFile(file, JSON.stringify(args), { signal, mode: 0o600 });
+  const text = await ssh(vm, `trap 'rm -f ${file}' EXIT
+sudo -n ip netns exec ap runuser -u nobody -- python3 -I /opt/ap-helper.py < ${file}`, signal);
+  const result = JSON.parse(text);
+  if (result.timed_out) result.exit_code = 124;
+  return result;
+}
