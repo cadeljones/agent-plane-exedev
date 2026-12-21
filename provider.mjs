@@ -1,6 +1,7 @@
 import { randomBytes, createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { initialize, placement, requireValid, run, wake } from "./machines.mjs";
 
 const tag = "ap-native-worker";
@@ -49,7 +50,14 @@ export function provider(api, env, now = Date.now) {
     const vm = await locate(slot, signal);
     if (vm) {
       await vm.rm({ signal });
-      requireValid(!await locate(slot, signal), "cleanup_pending");
+      // Deletion can be acknowledged before the inventory view catches up.
+      let remaining = await locate(slot, signal);
+      for (const ms of [200, 400, 800, 1600]) {
+        if (!remaining) break;
+        await delay(ms, undefined, { signal });
+        remaining = await locate(slot, signal);
+      }
+      requireValid(!remaining, "cleanup_pending");
     }
     // Keep an uncertain name under observation if the create reply was lost.
     if (slot.created || !slot.name) save({ id, retired: slot.retired });
@@ -64,7 +72,8 @@ export function provider(api, env, now = Date.now) {
     const existing = slots.get(id);
     if (existing) {
       requireValid(!existing.retired && existing.ready && existing.expires > now() &&
-        existing.binding === binding && await locate(existing, signal), "unauthorized_operation");
+        existing.binding === binding && (await locate(existing, signal))?.info.status === "running",
+        "unauthorized_operation");
       return existing.result;
     }
     const plan = placement(p, env, now());
