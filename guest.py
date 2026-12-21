@@ -105,6 +105,8 @@ def run(args):
     os.environ["HOME"] = "/workspace/home"
     os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin"
     if args["operation"] == "exec_bounded":
+        with open("/opt/ap-git.json") as identity:
+            os.environ.update(json.load(identity))
         return execute(args)
     parts = args["path"].split("/")
     if any(p in ("", ".", "..") for p in parts):

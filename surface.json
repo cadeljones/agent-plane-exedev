@@ -11,6 +11,7 @@
     "workspace_hooks": true,
     "scratch_from": true,
     "progress": true,
+    "git_identity": true,
     "service_command": "/usr/local/bin/ap-services",
     "binary_reads": true
   },

@@ -20,7 +20,18 @@ export function placement(p, env, now) {
     expires * 1000 <= now + 3600000);
   requireValid(Number.isInteger(cpus) && cpus >= 1 && cpus <= 4 &&
     Number.isInteger(memory_mib) && memory_mib >= 512 && memory_mib <= 8192);
-  const plan = { harness, cpus, memory_mib, expires: expires * 1000 };
+  const git = {};
+  if (p.git_identity) {
+    for (const role of ["author", "committer"]) {
+      const person = p.git_identity[role] ?? p.git_identity.author;
+      for (const field of ["name", "email"]) {
+        const value = person?.[field];
+        requireValid(typeof value === "string" && value.trim() && Buffer.byteLength(value) <= 256 && !/[<>\r\n\0]/.test(value));
+        git[`GIT_${role}_${field}`.toUpperCase()] = value;
+      }
+    }
+  }
+  const plan = { harness, cpus, memory_mib, git, expires: expires * 1000 };
   if (!harness) {
     requireValid(!p.runtime || ["cloud", "exedev"].includes(p.runtime));
     requireValid(!p.network, "unsupported_operation");
@@ -111,9 +122,12 @@ sudo -n systemd-run --unit=ap-guest --property=EnvironmentFile=/run/ap-guest.env
     return;
   }
   await vm.writeFile("ap-helper.py", helper, options);
+  await vm.writeFile("ap-git.json", JSON.stringify(plan.git), options);
   if (plan.source) await vm.writeFile("source.tar.gz", plan.source, options);
   await ssh(vm, `set -eu
 sudo -n install -m 555 ap-helper.py /opt/ap-helper.py
+sudo -n install -m 444 ap-git.json /opt/ap-git.json
+rm ap-git.json
 sudo -n install -d -m 700 -o nobody /workspace/repo
 test -e /run/netns/ap || sudo -n ip netns add ap
 sudo -n ip -n ap link set lo up
