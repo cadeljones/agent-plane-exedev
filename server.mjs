@@ -6,9 +6,12 @@ import { provider, computeOperations } from "./provider.mjs";
 import { credentials } from "./credentials.mjs";
 
 function failure(id, reason_code, code = -32000) {
-  const message = "exe.dev operation failed";
+  const source = reason_code === "source_unavailable";
+  const message = source ? "Repository or ref unavailable" : "exe.dev operation failed";
   return { jsonrpc: "2.0", id, error: { code, message, data: {
-    reason_code, message, corrective_action: "Check surface configuration and worker inventory.",
+    reason_code: source ? "invalid_parameters" : reason_code, message,
+    corrective_action: source ? "Configure an approved GitHub repository, a local Git mirror, or a staged source archive." :
+      "Check surface configuration and worker inventory.",
   } } };
 }
 

@@ -98,6 +98,8 @@ def execute(args):
 def run(args):
     root = os.open("/workspace/repo", os.O_DIRECTORY | os.O_NOFOLLOW)
     os.fchdir(root)
+    os.environ["HOME"] = "/workspace/home"
+    os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin"
     if args["operation"] == "exec_bounded":
         return execute(args)
     parts = args["path"].split("/")
