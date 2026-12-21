@@ -1,6 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -17,6 +20,25 @@ const tag = "agent-plane-worker";
 const runtime = "exedev";
 const profile = { cpus: 1, memory_mib: 2048 };
 const leaseMs = 10 * 60_000;
+const maxLeaseMs = 3600000;
+const fencePath = (dir, sandbox) =>
+  join(dir, `retired-${createHash("sha256").update(sandbox).digest("hex")}`);
+
+// A supervisor can die before its child submits create. Fence even an
+// already-absent ID before acknowledging teardown, across service restarts.
+function retire(dir, sandbox, now) {
+  const path = fencePath(dir, sandbox);
+  writeFileSync(path + ".new", String(now + maxLeaseMs + 60000), {
+    mode: 0o600, flush: true,
+  });
+  renameSync(path + ".new", path);
+  const fd = openSync(dir, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
 const streamLimit = 256 * 1024 + 4;
 export function workloadLimit(p) {
   if (p?.operation !== "exec_bounded" || p.runtime_control !== true) return 0;
@@ -250,6 +272,11 @@ export function provider(api, dir, now = Date.now, capacity = 1) {
       }
     },
     async sweep() {
+      for (const name of readdirSync(dir)) {
+        if (!/^retired-[0-9a-f]{64}$/.test(name)) continue;
+        const path = join(dir, name);
+        if (Number(readFileSync(path, "utf8")) <= now()) unlinkSync(path);
+      }
       const results = await Promise.allSettled(
         [...workers].map(async ([key, w]) => {
           await w.sweep();
@@ -313,7 +340,10 @@ function worker(api, file, now, workers) {
     );
     const base = { sandbox_id: sandbox, surface_id };
     const missing = { ...base, state: "missing" };
+    const dir = join(file, "..");
+    if (operation === "terminate") retire(dir, sandbox, now());
     if (operation === "create") {
+      if (existsSync(fencePath(dir, sandbox))) throw conflict();
       const { identity, resources = {}, runtime: requested = runtime } = p;
       requireValid(
         requested === runtime &&
@@ -354,7 +384,7 @@ function worker(api, file, now, workers) {
         p.expires === undefined ||
           (Number.isSafeInteger(p.expires) &&
             p.expires * 1000 > now() &&
-            p.expires * 1000 <= now() + 3600000),
+            p.expires * 1000 <= now() + maxLeaseMs),
       );
       const size = { ...profile, ...resources };
       const role = p.role ?? "sandbox";
