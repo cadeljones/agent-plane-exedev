@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 
 const helper = readFileSync(new URL("./guest.py", import.meta.url));
 const relay = readFileSync(new URL("./egress.py", import.meta.url));
+const services = readFileSync(new URL("./services.py", import.meta.url));
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 export function requireValid(ok, code = "invalid_parameters") {
@@ -52,6 +53,23 @@ async function ssh(vm, command, signal) {
   return result.stdout;
 }
 
+export async function startSupervisor(vm, expires, memory, signal, restore = false) {
+  await vm.writeFile("ap-services.py", services, { signal, mode: 0o600 });
+  await ssh(vm, `set -eu
+sudo -n install -m 555 ap-services.py /usr/local/bin/ap-services
+rm ap-services.py
+sudo -n install -d -m 700 -o nobody /workspace/home /workspace/.ap-services /run/ap-services
+sudo -n systemctl set-property --runtime apwork.slice MemoryMax=${memory}M MemorySwapMax=0
+sudo -n systemctl stop ap-services.service 2>/dev/null || true
+sudo -n rm -f /run/ap-services/control
+sudo -n systemd-run --quiet --collect --unit=ap-services --slice=apwork.slice \
+  -p KillMode=control-group -p RuntimeMaxSec=${Math.max(1, Math.ceil((expires - Date.now()) / 1000))} \
+  /usr/sbin/ip netns exec ap runuser -u nobody -- /usr/local/bin/ap-services serve
+for i in $(seq 1 50); do sudo -n test -S /run/ap-services/control && break; sleep .1; done
+sudo -n test -S /run/ap-services/control
+${restore ? "sudo -n ip netns exec ap runuser -u nobody -- /usr/local/bin/ap-services restore" : ""}`, signal);
+}
+
 export async function initialize(vm, plan, signal) {
   await vm.waitUntilReady({ signal, waitUntil: "ssh", timeoutMs: 60000 });
   const options = { signal, mode: 0o600 };
@@ -79,10 +97,12 @@ test -z "$(sudo -n ip -n ap route show)"
 ${plan.source ? "sudo -n ip netns exec ap runuser -u nobody -- tar xzf - -C /workspace/repo < source.tar.gz" : ""}
 ${plan.commit ? "sudo -n ip netns exec ap runuser -u nobody -- git -C /workspace/repo -c core.hooksPath=/dev/null reset --hard --quiet HEAD" : ""}
 rm -f source.tar.gz`, signal);
+  await startSupervisor(vm, plan.expires, plan.memory_mib, signal);
 }
 
 export async function suspend(vm, signal) {
   await ssh(vm, `set -eu
+sudo -n systemctl stop ap-services.service
 sudo -n runuser -u nobody -- rm -f -- /workspace/repo/.agent-plane-identity /workspace/repo/.sandbox-token
 rm -f -- job-* source.tar.gz ap-helper.py
 sync`, signal);
@@ -143,7 +163,7 @@ export async function run(vm, p, expires, signal, memory, network) {
     "/usr/sbin/ip netns exec ap runuser -u nobody -- python3 -I /opt/ap-helper.py";
   await vm.writeFile(file, JSON.stringify(args), { signal, mode: 0o600 });
   const text = await ssh(vm, `trap 'rm -f ${file}' EXIT
-sudo -n systemd-run --quiet --collect --pipe --wait -p MemoryMax=${memory}M -p MemorySwapMax=0 \
+sudo -n systemd-run --quiet --collect --pipe --wait --slice=apwork.slice -p MemoryMax=${memory}M -p MemorySwapMax=0 \
   -p KillMode=control-group -p RuntimeMaxSec=${Math.max(1, Math.ceil((expires-Date.now())/1000))} \
   ${launch} < ${file}`, signal);
   const result = JSON.parse(text);

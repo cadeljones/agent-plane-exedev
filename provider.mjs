@@ -2,7 +2,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { configureNetwork, initialize, placement, requireValid, run, suspend, wake } from "./machines.mjs";
+import { configureNetwork, initialize, placement, requireValid, run, startSupervisor, suspend, wake } from "./machines.mjs";
 import { resolveImage } from "./images.mjs";
 import { source } from "./source.mjs";
 
@@ -284,6 +284,7 @@ export function provider(api, env, now = Date.now) {
           if (slot.identity) save({ ...slot, identity: null, binding: null, revoked });
           await wake(vm, deadline);
           if (slot.network) await configureNetwork(vm, slot.network, deadline);
+          await startSupervisor(vm, expires, slot.memory, deadline, true);
           deadline.throwIfAborted();
           save({ ...slot, binding: null, identity, revoked, expires });
           return { sandbox_id: id, state: "running" };

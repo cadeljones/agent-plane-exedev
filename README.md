@@ -100,6 +100,26 @@ Stage trusted archives without a leading directory under
 sudo, iproute2, runuser and tar. Workloads start offline. Harness placement
 and preview tunnels are not advertised.
 
+## Long-running services
+
+Inside a sandbox run `ap-services start` to launch `.agents/services.yaml`,
+`ap-services status` to inspect processes, or `ap-services stop` to disable
+them. The same commands work via `exec_bounded` or MCP exec. Start accepts
+an optional JSON array of additional declarations. Example:
+
+```yaml
+services:
+  docs:
+    command: python3 -m http.server 8080
+    ready_cmd: curl -fsS http://127.0.0.1:8080/
+```
+
+Services share the workload's memory budget and loopback namespace. Logs
+are in `/workspace/.ap-services/NAME.log`. The supervisor restores enabled
+services after wake. It needs Python 3 with PyYAML for YAML files. Use no
+secrets in declarations, which are stored on disk. Stock Agent Plane does
+not automatically issue the start command for plugin services.
+
 ## Network access
 
 `egress_policy` takes the broker's normalized network object. `none` keeps
