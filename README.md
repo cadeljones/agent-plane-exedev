@@ -47,7 +47,8 @@ hooks or credentials. Compressed transfer limit: 32 MiB. Submodules, LFS
 hydration and pushing are not automatic. Static archives work only without
 a requested ref. With `AP_SCRATCH_DIR` set to the provisioner's trusted
 scratch Git directory, explicit `refs/scratch/...` checkouts require the
-caller to supply the authorized `session_id`. Stock MCP does not send it.
+caller to supply the authorized `session_id`. Use a provisioner that forwards
+the session binding for surfaces advertising `workspace_hooks`.
 
 For same-session children, `create` accepts `scratch_from` (a running
 parent sandbox ID). The provider transfers a fresh working-tree snapshot
@@ -58,6 +59,79 @@ Both require matching session, project, compartment, runtime and repository
 and a still-valid parent lease. The parent remains independent and still
 counts against worker capacity. Neither field can be combined with `image_id`
 or `snapshot_id`. Automatic handoff requires provisioner support.
+
+## Scoped checkout and return
+
+`checkout.py` is an operator client for **one-shot shell jobs** on a
+single-user native appliance. It uses Agent Plane's scratch upload and
+`create_sandbox` / `wait_sandbox` / `read_sandbox_artifact` APIs. It does
+not intercept interactive `ap pi` sessions or automatically sync on `ap end`.
+
+### Appliance setup
+
+Use the same plugin revision on both machines, Python 3.10+, Git and operator
+SSH access. The host helper lives at `~/exedev-native/checkout_host.py`.
+It requires a declared catalog repository, the local dispatcher (4040),
+broker (4060), MCP gateway (4082), and a provisioner with scratch Git,
+workspace hooks, binary reads and plugin artifact capture. The single-user
+controller holds dispatcher authority and issues a scoped sandbox MCP token
+for the job. Do not expose this script as a remote API or grant untrusted
+users SSH access. This is for an operator-controlled, offline, one-CPU,
+2 GiB exe.dev surface, not multi-tenant policy delegation.
+
+With the appliance running and idle, on the controller:
+
+```sh
+cd ~/exedev-native
+node admin.mjs inventory
+python3 -B configure_checkout.py /absolute/path/to/active/bundle
+systemctl --user restart exedev-native agent-plane-daemon
+```
+
+The setup command expects the daemon's installed `services.json` to match the
+bundle. It points `AP_SCRATCH_DIR` at `data-provisioner/scratch_git`, pairs
+the provisioner's capability verification secret with the broker's, and,
+if needed, registers the MCP gateway service identity with audience `broker`.
+It updates both copies of the service manifest and saves the prior manifest
+as `services.before-checkout.json` inside the private bundle. Keep manifests,
+environment files and backups private. Recheck after appliance upgrades.
+
+### Run from the local Git root
+
+```sh
+python3 ~/exedev-native/checkout.py --host controller.example \
+  -i ~/.ssh/agent-plane --repo owner/project \
+  --scope sites/example --scope shared/styles.css \
+  --artifact sites/example/index.html --out ../review-001 \
+  'sed -i "s/Old headline/New headline/" sites/example/index.html; grep -q "New headline" sites/example/index.html'
+git apply --check ../review-001/changes.patch
+```
+
+Use literal, repository-relative paths. The snapshot contains tracked and
+non-ignored untracked regular files in scope, with local edits but no history,
+remotes or operator Git credentials. Common secrets such as `.env*` and private
+key files are excluded; review the scope for other sensitive data. Symlinks
+and submodules are unsupported. All scopes are writable. A fresh `--out`
+directory outside the checkout holds the receipt, requested artifacts and
+patch. The worker runs `sh -ec` offline. Include dependencies explicitly.
+
+- Default: produce `changes.patch` for review. `untrusted.patch` is the raw
+  artifact, preserved for diagnosis even on validation failure. Do not apply
+  that raw file. Artifacts are untrusted data, not commands.
+- `--apply`: apply validated changes to the working tree, leaving the index
+  alone. A concurrent change to a touched path stops the return.
+- `--branch review/name`: create a new local branch from HEAD without switching
+  branches. Touched paths must match HEAD at dispatch. Add `--push` to publish
+  a **new** branch to the local checkout's `origin` with local Git credentials.
+  An existing remote branch is never updated. `--repo` selects the appliance
+  project, not the push destination.
+
+The runner verifies the scratch commit, captures a binary Git diff plus
+explicit artifacts before teardown, checks artifact digests and validates
+patch paths against the original scope. It revokes the session on exit.
+Default limits: 32 MiB compressed snapshot, 10 MiB per artifact (including
+the patch), 50 MiB total and a 300-second MCP lease. A missing or oversized
+artifact fails the return. Use a client subdirectory for large monorepos.
 
 ## Manual installation and verification
 
